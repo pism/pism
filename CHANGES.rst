@@ -5,6 +5,8 @@ Changes from 2.3.3 to 2.3.4
 
 - Fix `issue 594`_: `pism_async_writer` hanging with parallel `netCDF4` module or when
   using MPICH-based MPI with many MPI processes.
+- Fix a bug reported by Ken Mankoff: output files did not include "accumulator" variables
+  needed by some diagnostic quantities.
 
 Changes from 2.3.2 to 2.3.3
 ===========================
