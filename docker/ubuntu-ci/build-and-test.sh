@@ -41,9 +41,12 @@ container_pism_dir=/home/builder/project
 
 cmd="cd ${container_pism_dir}/docker/ubuntu-ci/ && ./build.sh"
 
-if [ ${target} == "all" && ! -z ${run_analyzer} ];
+if [ ${target} == "all" ];
 then
-  cmd="${cmd} && ./run-tests.sh"
+  if [ -z ${run_analyzer} ];
+  then
+    cmd="${cmd} && ./run-tests.sh"
+  fi
 fi
 
 docker run --rm -it \
