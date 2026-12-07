@@ -3,6 +3,9 @@
 Changes from 2.3.3 to 2.3.4
 ===========================
 
+- Process signals (e.g. `SIGTERM` sent by a job scheduler) at the same time step on all
+  MPI ranks. Before this change ranks could stop at different time steps and the run could
+  hang while writing its output.
 - Fix `issue 594`_: `pism_async_writer` hanging with parallel `netCDF4` module or when
   using MPICH-based MPI with many MPI processes.
 
