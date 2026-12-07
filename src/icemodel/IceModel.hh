@@ -360,6 +360,8 @@ protected:
   double m_dt_TempAge;
 
   unsigned int m_skip_countdown;
+  //! true if m_t_TempAge and m_dt_TempAge were read from a restart file ('exact' mode)
+  bool m_restored_t_TempAge;
 
   std::string m_adaptive_timestep_reason;
 
@@ -383,6 +385,9 @@ protected:
   // see energy.cc
   virtual void bedrock_thermal_model_step(double t, double dt);
   virtual void energy_step(double t, double dt);
+  void finish_skipped_steps();
+  bool saving_is_safe(bool checkpoint) const;
+  void read_deferred_interval(const File &file, unsigned int record);
 
   virtual void hydrology_step(double t, double dt);
 

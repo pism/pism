@@ -97,7 +97,21 @@ std::set<VariableMetadata> IceModel::common_metadata() const {
       .set_time_dependent(true)
       .set_output_type(io::PISM_INT);
 
-  std::set<VariableMetadata> result = { wall_clock, myph, step_counter, m_output_global_attributes,
+  // interval deferred by the skipping mechanism (see time_stepping.skip.restart)
+  VariableMetadata deferred("time_stepping_deferred_interval", m_sys);
+  deferred.long_name("time since the last energy and age update (deferred by the skipping mechanism)")
+      .units("seconds")
+      .set_time_dependent(true)
+      .set_output_type(io::PISM_DOUBLE);
+
+  VariableMetadata last_update("time_stepping_last_energy_update", m_sys);
+  last_update.long_name("time of the last energy and age update (model time, seconds; see time_stepping_deferred_interval)")
+      .units("seconds")
+      .set_time_dependent(true)
+      .set_output_type(io::PISM_DOUBLE);
+
+  std::set<VariableMetadata> result = { wall_clock, myph, step_counter, deferred, last_update,
+                                        m_output_global_attributes,
                                         config_metadata(*m_config) };
 
   {
@@ -201,6 +215,8 @@ void IceModel::write_run_stats(const OutputFile &file) const {
   file.write_array("wall_clock_time", start, count, { wall_clock_hours });
   file.write_array("model_years_per_processor_hour", start, count, { model_years / proc_hours });
   file.write_array("step_counter", start, count, { (double)m_step_counter });
+  file.write_array("time_stepping_deferred_interval", start, count, { m_dt_TempAge });
+  file.write_array("time_stepping_last_energy_update", start, count, { m_t_TempAge });
 }
 
 void IceModel::define_variables(const OutputFile &file,

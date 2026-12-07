@@ -2937,6 +2937,11 @@ netcdf pism_config {
     pism_config:time_stepping.skip.enabled_option = "skip";
     pism_config:time_stepping.skip.enabled_type = "flag";
 
+    pism_config:time_stepping.skip.restart = "catch_up";
+    pism_config:time_stepping.skip.restart_choices = "none,catch_up,exact";
+    pism_config:time_stepping.skip.restart_doc = "With the skipping mechanism the energy and age steps are deferred to the next full step. 'none': save the model state at any step and drop the deferred part when the run ends (a restarted run never applies it). 'catch_up': complete the deferred energy and age steps at the end of the run (end time or signal) and write checkpoints only after full steps. 'exact': stop on a signal and write checkpoints only at the end of a skipping cycle (before the next full step) and save the deferred interval, so that a restarted run continues exactly as an uninterrupted one; the end of the run is handled as in 'catch_up'.";
+    pism_config:time_stepping.skip.restart_type = "keyword";
+
     pism_config:time_stepping.skip.max = 10;
     pism_config:time_stepping.skip.max_doc = "Number of mass-balance steps, including SIA diffusivity updates, to perform before a the temperature, age, and SSA stress balance computations are done";
     pism_config:time_stepping.skip.max_option = "skip_max";

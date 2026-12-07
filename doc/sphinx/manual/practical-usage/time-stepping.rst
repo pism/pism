@@ -86,6 +86,29 @@ step length.
       significantly, and likewise the basal sliding velocity if it comes from the SSA
       calculation.
 
+   With skipping, energy and age are updated at full time steps only, over the time since
+   the previous full step. When a run stops after a skipped step the energy and age steps
+   for this interval are still pending. The parameter :config:`time_stepping.skip.restart`
+   controls how they are handled:
+
+   - `catch_up` (default): complete the pending steps before saving the model state at the
+     end of the run (the end time or a signal such as `SIGTERM`). Checkpoints
+     (:config:`output.checkpoint.interval`) are written only after full steps.
+   - `exact`: on a signal, keep stepping until the end of the current skipping cycle (at
+     most :config:`time_stepping.skip.max` steps) and save the model state with the
+     pending interval (variables `time_stepping_deferred_interval` and
+     `time_stepping_last_energy_update`). A run re-started from this file with the same
+     setting takes the same full step as an uninterrupted run would, so the two produce the
+     same results. Use this mode for runs that are stopped and re-started by a job
+     scheduler (e.g. by sending `SIGTERM` before the time limit). The end of the run is
+     handled as in `catch_up`.
+   - `none`: save the state at any step and drop the pending steps (PISM's behavior before
+     this parameter was added).
+
+   Note that stopping a run with :config:`time.run_length` or
+   :config:`time.end` and continuing it in a new run changes the sequence of time steps,
+   so the results are close to, but not the same as, those of an uninterrupted run.
+
 #. Atmosphere, surface process, ocean, and sea level forcing components.
 
 #. A bed deformation model (see :ref:`sec-bed-def` and

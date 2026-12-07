@@ -153,6 +153,7 @@ void IceModel::reset_counters() {
   m_dt_TempAge       = 0.0;
   m_dt             = 0.0;
   m_skip_countdown = 0;
+  m_restored_t_TempAge = false;
 
   {
     int year_increment = static_cast<int>(m_config->get_number("time_stepping.hit_multiples"));
@@ -753,6 +754,9 @@ IceModelTerminationReason IceModel::run() {
   bool do_mass_conserve = m_config->get_flag("geometry.update.enabled");
   bool do_energy = set_member(m_config->get_string("energy.model"), {"cold", "enthalpy"});
   bool do_skip = m_config->get_flag("time_stepping.skip.enabled");
+  // handling of the energy and age steps deferred by the skipping mechanism when the run
+  // stops (see time_stepping.skip.restart and saving_is_safe())
+  const std::string restart_mode = m_config->get_string("time_stepping.skip.restart");
 
   // Enforce consistency *and* remove icebergs. During time-stepping we remove icebergs at
   // the end of the time step, so we need to ensure that ice geometry is "OK" before the
@@ -777,8 +781,13 @@ IceModelTerminationReason IceModel::run() {
   print_summary_line(true, do_energy, 0.0, 0.0, 0.0, 0.0, 0.0);
   print_summary(do_energy, 0.0 /* time step length is not known yet */);  // report starting state
 
-  m_t_TempAge = m_time->current();
-  m_dt_TempAge = 0.0;
+  // m_dt_TempAge is the interval deferred by the skipping mechanism: zero, or read from the
+  // input file by a restart in the 'exact' mode (see read_deferred_interval())
+  if (restart_mode == "none" or not m_restored_t_TempAge) {
+    m_dt_TempAge = 0.0;
+    m_t_TempAge  = m_time->current();
+  }
+  m_restored_t_TempAge = false;
 
   IceModelTerminationReason termination_reason = PISM_DONE;
   // main loop for time evolution
@@ -816,14 +825,96 @@ IceModelTerminationReason IceModel::run() {
       break;
     }
 
-    if (process_signals() != 0) {
+    // Each rank catches a signal on its own, possibly at different time steps: act on it at
+    // the same step on all ranks (otherwise the ones that stop wait for the others in the
+    // collective writes, which keep stepping).
+    pism_signal = GlobalMax(m_grid->com, (int)pism_signal);
+
+    // In the 'exact' mode a signal is processed only at the end of a skipping cycle (it stays
+    // pending until then).
+    if (saving_is_safe(false) and process_signals() != 0) {
       termination_reason = PISM_SIGNAL;
       break;
     }
   } // end of the time-stepping loop
   profiling.stage_end("time-stepping loop");
 
+  // Complete the deferred energy and age steps before the model state is saved, except
+  // after a signal in the 'exact' mode: then the deferred interval is saved instead and
+  // a restarted run applies it at its first (full) step.
+  const bool exact_stop = restart_mode == "exact" and termination_reason != PISM_DONE;
+  if (restart_mode != "none" and not exact_stop) {
+    finish_skipped_steps();
+  }
+
   return termination_reason;
+}
+
+//! Can the model state be saved now (on a signal or at a checkpoint)?
+/*!
+ * With the skipping mechanism the energy and age steps are deferred to the next full step.
+ *
+ * - 'none': always.
+ * - 'catch_up': signals always (the run ends and finish_skipped_steps() completes the
+ *   deferred steps before saving); checkpoints only after a full step (the run continues,
+ *   so the saved state must not have deferred steps).
+ * - 'exact': only at the end of a skipping cycle (the next step is a full step). The saved
+ *   state plus the deferred interval (written by write_run_stats()) let a restarted run take
+ *   the same full step as an uninterrupted run.
+ *
+ * @param[in] checkpoint true for a checkpoint, false for a signal
+ */
+bool IceModel::saving_is_safe(bool checkpoint) const {
+  const std::string mode = m_config->get_string("time_stepping.skip.restart");
+  if (mode == "exact") {
+    return m_skip_countdown == 0;
+  }
+  if (mode == "catch_up" and checkpoint) {
+    return m_dt_TempAge == 0.0;
+  }
+  return true;
+}
+
+//! Complete the energy and age steps deferred by the skipping mechanism.
+/*!
+ * Energy and age are updated at the full steps only, over the time since the previous full
+ * step. A run ending after a skipped step would save enthalpy and age at an earlier time and
+ * a run restarted from that state would never apply the deferred part. Called at the end of
+ * run() (see time_stepping.skip.restart); does nothing after a full step.
+ */
+void IceModel::finish_skipped_steps() {
+  if (m_dt_TempAge <= 0.0) {
+    return;
+  }
+
+  const Profiling &profiling = m_ctx->profiling();
+
+  combine_basal_melt_rate(m_geometry, m_ocean->shelf_base_mass_flux(),
+                          m_energy_model->basal_melt_rate(), m_basal_melt_rate);
+
+  profiling.begin("stress_balance");
+  m_stress_balance->update(stress_balance_inputs(), true);
+  profiling.end("stress_balance");
+
+  if (m_age_model) {
+    AgeModelInputs inputs;
+    inputs.ice_thickness = &m_geometry.ice_thickness;
+    inputs.u3            = &m_stress_balance->velocity_u();
+    inputs.v3            = &m_stress_balance->velocity_v();
+    inputs.w3            = &m_stress_balance->velocity_w();
+
+    profiling.begin("age");
+    m_age_model->update(m_t_TempAge, m_dt_TempAge, inputs);
+    profiling.end("age");
+  }
+
+  profiling.begin("energy");
+  energy_step(m_t_TempAge, m_dt_TempAge);
+  profiling.end("energy");
+
+  m_t_TempAge      = m_time->current();
+  m_dt_TempAge     = 0.0;
+  m_skip_countdown = 0;
 }
 
 //! Manage the initialization of the IceModel object.
