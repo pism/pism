@@ -3,6 +3,11 @@
 Changes from 2.3.3 to 2.3.4
 ===========================
 
+- Save the bed relief of the Lingle-Clark bed deformation model (`bed_relief`) in output
+  files and read it when re-starting. Before this change PISM re-computed it as the
+  difference of the bed elevation and the plate displacement, which is not exact
+  (round-off) unless the bed is flat: re-started runs differed from uninterrupted ones after
+  the next bed deformation update.
 - Fix `issue 594`_: `pism_async_writer` hanging with parallel `netCDF4` module or when
   using MPICH-based MPI with many MPI processes.
 

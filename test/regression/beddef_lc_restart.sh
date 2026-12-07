@@ -27,6 +27,10 @@ grid="-Lz 5000 -Mz 3 -Mx ${Mx} -My ${My}"
 # Create the input file
 ${mpi} ${pism} -eisII A ${grid} -y 1000 -o out0.nc -verbose 1
 
+# Use a bed that is not flat: re-computing the bed relief from the bed elevation and the
+# plate displacement is exact for a flat bed, but not in general.
+ncap2 -O -s 'topg[$time,$y,$x]=300*sin(x/7.3e4)*cos(y/5.1e4)-123.456789' out0.nc out0.nc
+
 set -x
 
 # NB: The -spatial_times frequency (every 50 years) is chosen so that stopping the run at
