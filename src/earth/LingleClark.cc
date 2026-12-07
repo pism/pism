@@ -20,6 +20,7 @@
 
 #include "BedDef.hh"
 #include "pism/util/io/File.hh"
+#include "pism/util/io/IO_Flags.hh"
 #include "pism/util/Grid.hh"
 #include "pism/util/Config.hh"
 #include "pism/util/error_handling.hh"
@@ -213,11 +214,23 @@ std::shared_ptr<array::Scalar> LingleClark::elastic_load_response_matrix() const
  */
 void LingleClark::init_impl(const InputOptions &opts, const array::Scalar &ice_thickness,
                             const array::Scalar &sea_level_elevation) {
+  // true if the bed relief was read from the input file
+  bool relief_was_read = false;
+
   if (opts.type == INIT_RESTART) {
     // Set viscous displacement by reading from the input file.
     m_viscous_displacement->read(opts.filename, opts.record);
     // Set elastic displacement by reading from the input file.
     m_elastic_displacement.read(opts.filename, opts.record);
+
+    // Read the bed relief if it is present. Re-computing it as the difference of the bed
+    // elevation and the total displacement does not recover it exactly (round-off), which
+    // makes re-started runs differ from uninterrupted ones after the next bed update.
+    File input_file(m_grid->com, opts.filename, io::PISM_NETCDF3, io::PISM_READONLY);
+    if (input_file.variable_exists(m_relief.get_name())) {
+      m_relief.read(opts.filename, opts.record);
+      relief_was_read = true;
+    }
   } else if (opts.type == INIT_BOOTSTRAP) {
     this->bootstrap(m_topg, m_uplift, ice_thickness, sea_level_elevation);
   } else {
@@ -254,8 +267,10 @@ void LingleClark::init_impl(const InputOptions &opts, const array::Scalar &ice_t
 
   m_total_displacement.get_from_proc0(*m_work0);
 
-  // compute bed relief
-  m_topg.add(-1.0, m_total_displacement, m_relief);
+  if (not relief_was_read) {
+    // compute bed relief
+    m_topg.add(-1.0, m_total_displacement, m_relief);
+  }
 }
 
 /*!
@@ -321,7 +336,8 @@ void LingleClark::update_impl(const array::Scalar &load, double /*t*/, double dt
 }
 
 std::set<VariableMetadata> LingleClark::state_impl() const {
-  auto variables = array::metadata({&m_elastic_displacement, m_viscous_displacement.get()});
+  auto variables =
+      array::metadata({ &m_elastic_displacement, m_viscous_displacement.get(), &m_relief });
 
   return pism::combine(variables, BedDef::state_impl());
 }
@@ -331,6 +347,7 @@ void LingleClark::write_state_impl(const OutputFile &output) const {
 
   m_viscous_displacement->write(output);
   m_elastic_displacement.write(output);
+  m_relief.write(output);
 }
 
 DiagnosticList LingleClark::spatial_diagnostics_impl() const {
