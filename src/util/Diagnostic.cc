@@ -179,8 +179,10 @@ TSFluxDiagnostic::TSFluxDiagnostic(std::shared_ptr<const Grid> grid, const std::
 
 void TSSnapshotDiagnostic::evaluate(double t0, double t1, double v) {
 
-  // skip times before the beginning of this time step
-  while (m_current_time < m_requested_times->size() and (*m_requested_times)[m_current_time] < t0) {
+  // skip times before and including the beginning of this time step: `v` is the value at
+  // the end of the step, and times equal to `t0` were reported during the previous step
+  // (this also keeps the list of reported times the same as in rate and flux diagnostics)
+  while (m_current_time < m_requested_times->size() and (*m_requested_times)[m_current_time] <= t0) {
     m_current_time += 1;
   }
 

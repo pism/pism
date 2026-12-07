@@ -17,6 +17,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include <algorithm>
+
 #include "pism/icemodel/IceModel.hh"
 
 #include "pism/util/io/io_helpers.hh"
@@ -70,6 +72,22 @@ void IceModel::init_scalar_diagnostics() {
       throw;
     }
 
+    // Reporting intervals start no earlier than this run: replace requested times before
+    // the start of the run with the start time. Otherwise rates and fluxes for the first
+    // interval would be computed using only the part of it covered by this run (e.g. when
+    // re-starting and appending to an existing file).
+    {
+      double epsilon = m_config->get_number("time_stepping.resolution"), // usually one second
+          t0         = m_time->current();
+
+      auto &T = *m_scalar_times;
+      T.erase(std::remove_if(T.begin(), T.end(), [&](double t) { return t < t0 - epsilon; }),
+              T.end());
+      if (T.empty() or t0 + epsilon < T.front()) {
+        T.insert(T.begin(), t0);
+      }
+    }
+
     m_log->message(2, "  saving scalar time-series to '%s'\n", filename.c_str());
     m_log->message(2, "  times requested: %s\n", times.c_str());
 
@@ -114,17 +132,6 @@ void IceModel::init_scalar_diagnostics() {
     // default behavior is to move the file aside if it exists already; option allows appending
     if (append) {
       m_scalar_file->append();
-      if (m_scalar_file->time_dimension_length() > 0) {
-        // add the last saved time to the list of requested times so that the first time is interpreted
-        // as the end of a reporting time step
-        double epsilon = m_config->get_number("time_stepping.resolution"), // usually one second
-            t          = m_scalar_file->last_time_value();
-
-        // add this time only if it is strictly before the first requested one
-        if (t + epsilon < m_scalar_times->front()) {
-          m_scalar_times->insert(m_scalar_times->begin(), t);
-        }
-      }
     } else {
       std::set<VariableMetadata> variables = { config_metadata(*m_config),
                                                m_output_global_attributes };
