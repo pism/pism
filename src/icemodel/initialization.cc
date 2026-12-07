@@ -282,6 +282,11 @@ void IceModel::model_state_setup(InputOptions input_options) {
   {
     reset_counters();
 
+    // after reset_counters(): the interval deferred by the skipping mechanism ('exact' mode)
+    if (input_options.type == INIT_RESTART) {
+      read_deferred_interval(*input_file, input_options.record);
+    }
+
     auto startstr =
         pism::printf("PISM (%s) started on %d procs.", pism::revision, (int)m_grid->size());
     append_history(startstr + args_string());
@@ -979,6 +984,48 @@ void IceModel::compute_lat_lon() {
     // longitude and latitude.
     m_geometry.longitude.metadata()["initialized"] = "true";
     m_geometry.latitude.metadata()["initialized"] = "true";
+  }
+}
+
+//! Read the interval deferred by the skipping mechanism (saved in the 'exact' mode).
+/*!
+ * A run stopped by a signal in the 'exact' mode (time_stepping.skip.restart) saves enthalpy
+ * and age at the last full step, the time of that step and the time since then: the first
+ * step of the restarted run is a full step that applies the energy and age steps over the
+ * same interval as an uninterrupted run would. Both values are saved because the time of the
+ * last update is not exactly the current time minus the deferred interval in floating point,
+ * and a difference in the last bits changes later time steps. Files without these variables
+ * (or other modes) give no deferred interval.
+ */
+void IceModel::read_deferred_interval(const File &file, unsigned int record) {
+  m_dt_TempAge          = 0.0;
+  m_restored_t_TempAge  = false;
+
+  const std::string interval = "time_stepping_deferred_interval",
+                    last     = "time_stepping_last_energy_update";
+  if (m_config->get_string("time_stepping.skip.restart") != "exact" or
+      not file.variable_exists(interval) or not file.variable_exists(last)) {
+    return;
+  }
+
+  // (experiment ID, time) with output.experiment_id when the file was written, (time) otherwise
+  auto read = [&](const std::string &name) {
+    double value = 0.0;
+    if (file.dimensions(name).size() == 2) {
+      file.read_variable(name, { 0, record }, { 1, 1 }, &value);
+    } else {
+      file.read_variable(name, { record }, { 1 }, &value);
+    }
+    return value;
+  };
+
+  double dt = read(interval);
+  if (dt > 0.0) {
+    m_dt_TempAge         = dt;
+    m_t_TempAge          = read(last);
+    m_restored_t_TempAge = true;
+    m_log->message(2, "* Restarting with %f years of energy and age steps deferred by skipping...\n",
+                   m_time->convert_time_interval(dt, "years"));
   }
 }
 

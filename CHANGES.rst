@@ -3,6 +3,15 @@
 Changes from 2.3.3 to 2.3.4
 ===========================
 
+- Fix saving the model state with time step skipping (:config:`time_stepping.skip.enabled`).
+  Energy and age are updated at full time steps only, over the time since the previous full
+  step. A run that stopped after a skipped step (on a signal, at a checkpoint or at the end
+  of the run) saved enthalpy and age at the time of the last full step, and a run re-started
+  from that state never applied the deferred part. The new parameter
+  :config:`time_stepping.skip.restart` selects how the deferred steps are handled:
+  `catch_up` (default) completes them before the state is saved, `exact` stops on a signal
+  only at the end of a skipping cycle and saves the deferred interval so that a re-started
+  run continues as an uninterrupted one, and `none` restores the previous behavior.
 - Process signals (e.g. `SIGTERM` sent by a job scheduler) at the same time step on all
   MPI ranks. Before this change ranks could stop at different time steps and the run could
   hang while writing its output.

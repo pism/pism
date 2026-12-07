@@ -58,7 +58,9 @@ bool IceModel::write_checkpoint() {
 
   double wall_clock_hours = pism::wall_clock_hours(m_grid->com, m_start_time);
 
-  if (wall_clock_hours - m_last_checkpoint_time < checkpoint_interval) {
+  // with the skipping mechanism, write only when the saved state is complete (see
+  // saving_is_safe())
+  if (not saving_is_safe(true) or wall_clock_hours - m_last_checkpoint_time < checkpoint_interval) {
     return false;
   }
 
