@@ -3,6 +3,9 @@
 Changes from 2.3.3 to 2.3.4
 ===========================
 
+- Fix reading 2D and 3D variables from files written with `output.experiment_id` set
+  (e.g. when re-starting from such a file). PISM stopped with the error message "invalid
+  `axes[0]` = 5".
 - Fix `issue 594`_: `pism_async_writer` hanging with parallel `netCDF4` module or when
   using MPICH-based MPI with many MPI processes.
 
