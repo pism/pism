@@ -63,6 +63,8 @@ pism_test (pism_testing_tools test_regression_tools.py)
 
 pism_test (pism_exact_restartability_SIA_only test_01.sh)
 
+pism_test (pism_exact_restartability_experiment_id test_34.sh)
+
 pism_test (pism_processor_independence test_02.sh)
 
 pism_test (pism_zero_length_run test_03.sh)
