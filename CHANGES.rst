@@ -3,6 +3,13 @@
 Changes from 2.3.3 to 2.3.4
 ===========================
 
+- Fix appending to scalar time series (`-scalar_append`) when re-starting at a time that
+  is not a reporting time. Snapshot diagnostics (e.g. `ice_volume`) reported one more
+  record than rate and flux diagnostics, which shifted their values relative to `time`
+  and added records with uninitialized (often zero) times. Rates and fluxes for a
+  reporting interval that started before the beginning of a run were computed using only
+  the part of the interval covered by this run. Now reporting intervals start no earlier
+  than the beginning of a run.
 - Fix `issue 594`_: `pism_async_writer` hanging with parallel `netCDF4` module or when
   using MPICH-based MPI with many MPI processes.
 

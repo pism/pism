@@ -85,6 +85,8 @@ pism_test (regridding:no_enthalpy test_32.sh)
 
 pism_test (SIA_mass_conservation test_12.sh)
 
+pism_test (scalar_time_series_append test_35.sh)
+
 pism_test (temperature_continuity_base_polythermal temp_continuity.py)
 
 pism_test (enthalpy_symmetry_near_base test_13.sh)
