@@ -816,6 +816,11 @@ IceModelTerminationReason IceModel::run() {
       break;
     }
 
+    // Each rank catches a signal on its own, possibly at different time steps: act on it at
+    // the same step on all ranks (otherwise the ones that stop wait for the others in the
+    // collective writes, which keep stepping).
+    pism_signal = GlobalMax(m_grid->com, (int)pism_signal);
+
     if (process_signals() != 0) {
       termination_reason = PISM_SIGNAL;
       break;
