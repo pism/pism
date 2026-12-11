@@ -3,6 +3,12 @@
 Changes since v2.3.0
 ====================
 
+- Fix two latent bugs in FEM code (`src/util/fem/Element.cc`): the `z` component of the
+  dot product used to compute derivatives of shape functions, and the sign of `x` and `y`
+  components of normals to top and bottom faces of 3D `Q1` elements
+  (`fem::Q1Element3Face::normal()`). Neither affects model results: the former was used
+  by 2D elements only and PISM uses normals to lateral faces only.
+
 - Add the ability to scale ice melt in `-surface pdd` and `-surface debm_simple` using a
   multiplicative factor representing the influence of a surface debris layer. To read this
   spatially-variable (but time-independent) factor from a file, set
