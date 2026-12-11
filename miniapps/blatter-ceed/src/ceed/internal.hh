@@ -1,0 +1,99 @@
+/* Copyright (C) 2026 PISM Authors
+ *
+ * This file is part of PISM.
+ *
+ * PISM is free software; you can redistribute it and/or modify it under the
+ * terms of the GNU General Public License as published by the Free Software
+ * Foundation; either version 3 of the License, or (at your option) any later
+ * version.
+ *
+ * PISM is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ * FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with PISM; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ */
+
+#ifndef BLATTER_CEED_INTERNAL_HH
+#define BLATTER_CEED_INTERNAL_HH
+
+#include <vector>
+
+#include <ceed.h>
+
+#include "blatter.hh"
+
+/*! Call a libCEED function and convert its error into a PETSc error. */
+#define PetscCallCeed(ceed, ...)                                               \
+  do {                                                                         \
+    int ceed_ierr_ = __VA_ARGS__;                                              \
+    if (ceed_ierr_ != CEED_ERROR_SUCCESS) {                                    \
+      const char *ceed_message_ = NULL;                                        \
+      CeedGetErrorMessage(ceed, &ceed_message_);                               \
+      SETERRQ(PETSC_COMM_SELF, PETSC_ERR_LIB, "libCEED: %s", ceed_message_);  \
+    }                                                                          \
+  } while (0)
+
+/*! libCEED objects and the PETSc vectors used to apply them. */
+struct CeedData {
+  Ceed ceed = nullptr;
+
+  //! number of nodes in a local (ghosted) vector
+  PetscInt n_nodes = 0;
+
+  //! numbers of elements and faces owned by this rank
+  PetscInt n_elements = 0, n_basal = 0, n_top = 0, n_lateral = 0;
+
+  //! parameters of pointwise physics
+  CeedQFunctionContext context = nullptr;
+
+  //! residual: volume + basal sliding (null if this rank owns no elements)
+  CeedOperator op_residual = nullptr;
+  //! linearization of the residual at `state`
+  CeedOperator op_jacobian = nullptr;
+  //! context field used to switch between Newton and Picard linearizations
+  CeedContextFieldLabel newton_label = nullptr;
+
+  //! wrappers of PETSc local vectors (input and output of an operator)
+  CeedVector x = nullptr, y = nullptr;
+  //! the state the Jacobian is linearized at (a local vector with boundary conditions applied)
+  CeedVector state = nullptr;
+
+  //! PETSc work vectors
+  Vec X_local = nullptr, Y_local = nullptr, work = nullptr;
+
+  /*! @name Dirichlet boundary conditions and ice-free nodes
+   *
+   * `mask` is 1 at "free" nodes and 0 at nodes where the solution is prescribed,
+   * `not_mask` is its complement, `bc` contains prescribed values (zero at free nodes).
+   */
+  ///@{
+  Vec mask = nullptr, not_mask = nullptr, bc = nullptr;
+  Vec mask_local = nullptr, bc_local = nullptr;
+  ///@}
+
+  //! the part of the residual that does not depend on the solution (global)
+  Vec load = nullptr;
+
+  /*! @name Jacobian assembly in the COO format */
+  ///@{
+  //! number of entries produced by libCEED and the total (includes the diagonal at prescribed nodes)
+  PetscCount            coo_ceed_size = 0, coo_size = 0;
+  std::vector<PetscInt> coo_i, coo_j;
+  //! values; `coo_ones` is zero except for ones on the diagonal at prescribed nodes
+  CeedVector coo_values = nullptr, coo_ones = nullptr;
+  ///@}
+};
+
+inline CeedMemType ceed_mem_type(PetscMemType mem_type) {
+  return PetscMemTypeDevice(mem_type) ? CEED_MEM_DEVICE : CEED_MEM_HOST;
+}
+
+/* setup.cc */
+PetscErrorCode ceed_apply(CeedData *data, CeedOperator op, Vec X_local, Vec Y_local);
+PetscErrorCode ceed_apply_bc(BlatterApp *app, Vec X, Vec X_local);
+
+#endif /* BLATTER_CEED_INTERNAL_HH */

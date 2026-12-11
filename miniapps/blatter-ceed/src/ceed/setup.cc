@@ -1,0 +1,1115 @@
+/* Copyright (C) 2026 PISM Authors
+ *
+ * This file is part of PISM.
+ *
+ * PISM is free software; you can redistribute it and/or modify it under the
+ * terms of the GNU General Public License as published by the Free Software
+ * Foundation; either version 3 of the License, or (at your option) any later
+ * version.
+ *
+ * PISM is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ * FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with PISM; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ */
+
+/* The libCEED port of the Blatter solver: setup and residual evaluation.
+ *
+ * The two ingredients (see PORTING_NOTES.md):
+ *
+ * 1. Element restrictions: lists of node indices of hexahedral elements and of their
+ *    quadrilateral faces, built from the DMDA (see ElementLists below). All L-vectors use
+ *    the numbering of nodes of a DMDA *local* (ghosted) vector.
+ *
+ * 2. QFunctions (qfunctions/[a-z]*.h): the physics at quadrature points.
+ *
+ * Everything here runs once per geometry, on the host. The solve itself uses the
+ * operators created here: ceed_function() below and ceed_jacobian() in mat.cc.
+ */
+
+#include <cstddef>
+#include <cstdlib>
+#include <functional>
+
+#include "ceed/internal.hh"
+#include "ceed/qfunctions.h"
+#include "native/internal.hh"
+
+namespace {
+
+/*! Layout of the "geometry" L-vector: nodal coordinates and nodal inputs. */
+enum GeometryField { G_X = 0, G_Y, G_Z, G_SURFACE, G_TAUC, G_FLOATATION, G_SEA_LEVEL, G_HARDNESS, G_SIZE };
+
+/*! Number of quadrature points: 2x2x2 and 2x2 Gauss, as in PISM. */
+const CeedInt Q_volume = 8, Q_face = 4;
+
+enum LoadType { LOAD_SURFACE, LOAD_BASE, LOAD_LATERAL, LOAD_OCEAN_PRESSURE };
+
+/*! Lists of nodes of elements and faces owned by this rank.
+ *
+ * An element is owned by the rank that owns its "lower left" column of nodes; this is a
+ * non-overlapping partition, so contributions of all ranks are added together by
+ * DMLocalToGlobal(..., ADD_VALUES, ...).
+ *
+ * Nodes are listed in the tensor-product order used by libCEED (the first reference
+ * coordinate changes fastest), *not* in PISM's counter-clockwise order.
+ */
+struct ElementLists {
+  //! 8 nodes per element
+  std::vector<CeedInt> volume;
+  //! 4 nodes per face
+  std::vector<CeedInt> basal, top, lateral;
+};
+
+/*! Element restriction for a field stored in an L-vector with `dofs_per_node` values per
+ *  node: uses `n_comp` components starting from `first`.
+ */
+PetscErrorCode create_restriction(Ceed ceed, const std::vector<CeedInt> &nodes, CeedInt element_size, CeedInt n_comp,
+                                  CeedInt dofs_per_node, CeedInt first, PetscInt n_nodes, CeedElemRestriction *result) {
+  PetscFunctionBeginUser;
+  std::vector<CeedInt> offsets(nodes.size());
+  for (size_t k = 0; k < nodes.size(); ++k) {
+    offsets[k] = nodes[k] * dofs_per_node + first;
+  }
+  PetscCallCeed(ceed, CeedElemRestrictionCreate(ceed, (CeedInt)(nodes.size() / element_size), element_size, n_comp, 1,
+                                                (CeedSize)n_nodes * dofs_per_node, CEED_MEM_HOST, CEED_COPY_VALUES,
+                                                offsets.data(), result));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Restriction for data at quadrature points. Values at a point are contiguous: the
+ *  value of the component c at the point q of the element e is at (e * Q + q) * n_comp + c.
+ */
+PetscErrorCode create_strided_restriction(Ceed ceed, CeedInt n_elements, CeedInt Q, CeedInt n_comp,
+                                          CeedElemRestriction *result) {
+  PetscFunctionBeginUser;
+  const CeedInt strides[3] = { n_comp, 1, Q * n_comp };
+  PetscCallCeed(ceed, CeedElemRestrictionCreateStrided(ceed, n_elements, Q, n_comp, (CeedSize)n_elements * Q * n_comp,
+                                                       strides, result));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode create_qfunction(Ceed ceed, const BlatterQFunction &f, CeedQFunctionContext context,
+                                CeedQFunction *result) {
+  PetscFunctionBeginUser;
+  PetscCallCeed(ceed, CeedQFunctionCreateInterior(ceed, 1, f.function, f.source, result));
+  if (context != nullptr) {
+    PetscCallCeed(ceed, CeedQFunctionSetContext(*result, context));
+  }
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Build lists of elements and faces. This is the "ElemRestriction" part of the port: a
+ *  translation of the loops in Blatter::compute_residual().
+ */
+PetscErrorCode create_element_lists(BlatterApp *app, ElementLists &result) {
+  using namespace native;
+
+  PetscFunctionBeginUser;
+
+  const Config  &c       = app->config;
+  const Problem &problem = *app->problem;
+
+  DMDALocalInfo info;
+  PetscCall(DMDAGetLocalInfo(app->da, &info));
+  info = grid_transpose(info);
+
+  // index of a node in a DMDA local vector (STORAGE_ORDER)
+  auto node = [&info](int i, int j, int k) {
+    return (CeedInt)(((j - info.gys) * info.gxm + (i - info.gxs)) * info.gzm + (k - info.gzs));
+  };
+
+  // used to look up nodal values of 2D parameters the same way the native code does it
+  fem::Q1Element3 element(info, fem::Q13DQuadrature8(), c.dx, c.dy, c.x_min, c.y_min);
+
+  Parameters **P;
+  PetscCall(DMDAVecGetArrayRead(app->da2, app->P_local, &P));
+
+  int    node_type[Nk];
+  double bottom_elevation[Nk], ice_thickness[Nk], surface_elevation[Nk], sea_level[Nk], floatation[Nk], z[Nk];
+
+  bool need_basal   = problem.sliding or problem.has_base_load,
+       need_top     = problem.has_surface_load,
+       need_lateral = problem.ocean_pressure or problem.has_lateral_load;
+
+  // loop over elements owned by this rank
+  for (int j = info.ys; j < info.ys + info.ym; j++) {
+    for (int i = info.xs; i < info.xs + info.xm; i++) {
+
+      // skip if this element does not exist (the last column of nodes in a non-periodic
+      // direction)
+      if (i + 1 > info.gxs + info.gxm - 1 or j + 1 > info.gys + info.gym - 1) {
+        continue;
+      }
+
+      nodal_parameter_values(element, P, i, j, node_type, bottom_elevation, ice_thickness, surface_elevation,
+                             sea_level);
+
+      // skip ice-free (exterior) elements
+      if (exterior_element(node_type)) {
+        continue;
+      }
+
+      for (int k = 0; k < info.mz - 1; k++) {
+
+        for (int c3 = 0; c3 < 2; ++c3) {
+          for (int b = 0; b < 2; ++b) {
+            for (int a = 0; a < 2; ++a) {
+              result.volume.push_back(node(i + a, j + b, k + c3));
+            }
+          }
+        }
+
+        for (int n = 0; n < Nk; ++n) {
+          auto I = element.local_to_global(i, j, k, n);
+          z[n]   = grid_z(bottom_elevation[n], ice_thickness[n], info.mz, I.k);
+        }
+
+        // basal boundary
+        if (k == 0 and need_basal) {
+          for (int n = 0; n < Nk; ++n) {
+            auto I        = element.local_to_global(i, j, k, n);
+            floatation[n] = P[I.j][I.i].floatation;
+          }
+
+          PetscCheck(not(problem.sliding and grounding_line(floatation)), PETSC_COMM_SELF, PETSC_ERR_SUP,
+                     "elements containing the grounding line are not supported by the libCEED port");
+
+          for (int b = 0; b < 2; ++b) {
+            for (int a = 0; a < 2; ++a) {
+              result.basal.push_back(node(i + a, j + b, k));
+            }
+          }
+        }
+
+        // lateral boundary (see fem::q13d::incident_nodes for the order of faces)
+        //
+        // The order of nodes is chosen so that the cross product of tangent vectors is an
+        // *outward* normal.
+        if (need_lateral) {
+          for (int f = 0; f < 4; ++f) {
+            if (not problem.marine_boundary(f, node_type, bottom_elevation, sea_level)) {
+              continue;
+            }
+
+            PetscCheck(not(problem.ocean_pressure and partially_submerged_face(f, z, sea_level)), PETSC_COMM_SELF,
+                       PETSC_ERR_SUP, "partially submerged faces are not supported by the libCEED port");
+
+            for (int b = 0; b < 2; ++b) {
+              for (int a = 0; a < 2; ++a) {
+                switch (f) {
+                case fem::q13d::FACE_LEFT: // tangents: z, y
+                  result.lateral.push_back(node(i, j + b, k + a));
+                  break;
+                case fem::q13d::FACE_RIGHT: // tangents: y, z
+                  result.lateral.push_back(node(i + 1, j + a, k + b));
+                  break;
+                case fem::q13d::FACE_FRONT: // tangents: x, z
+                  result.lateral.push_back(node(i + a, j, k + b));
+                  break;
+                default: // FACE_BACK; tangents: z, x
+                  result.lateral.push_back(node(i + b, j + 1, k + a));
+                }
+              }
+            }
+          }
+        }
+
+        // top boundary
+        if (k == info.mz - 2 and need_top) {
+          for (int b = 0; b < 2; ++b) {
+            for (int a = 0; a < 2; ++a) {
+              result.top.push_back(node(i + a, j + b, k + 1));
+            }
+          }
+        }
+      } // end of the loop over k
+    }
+  }
+
+  PetscCall(DMDAVecRestoreArrayRead(app->da2, app->P_local, &P));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Create the L-vector with nodal coordinates and nodal inputs. */
+PetscErrorCode create_geometry(BlatterApp *app, CeedVector *result) {
+  PetscFunctionBeginUser;
+
+  const Config &c    = app->config;
+  Ceed          ceed = app->ceed->ceed;
+
+  DMDALocalInfo info;
+  PetscCall(DMDAGetLocalInfo(app->da, &info));
+  info = grid_transpose(info);
+
+  PetscInt n_nodes = info.gxm * info.gym * info.gzm;
+
+  CeedScalar *g;
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)n_nodes * G_SIZE, result));
+  PetscCallCeed(ceed, CeedVectorGetArrayWrite(*result, CEED_MEM_HOST, &g));
+
+  Parameters **P;
+  PetscCall(DMDAVecGetArrayRead(app->da2, app->P_local, &P));
+  {
+    Hardness       hardness(app->da);
+    PetscScalar ***B = hardness.array();
+
+    PetscInt n = 0;
+    for (PetscInt j = info.gys; j < info.gys + info.gym; j++) {
+      for (PetscInt i = info.gxs; i < info.gxs + info.gxm; i++) {
+        for (PetscInt k = info.gzs; k < info.gzs + info.gzm; k++) { // STORAGE_ORDER
+          const Parameters &p = P[j][i];
+
+          g[n * G_SIZE + G_X]          = c.x_min + i * c.dx;
+          g[n * G_SIZE + G_Y]          = c.y_min + j * c.dy;
+          g[n * G_SIZE + G_Z]          = grid_z(p.bed, p.thickness, info.mz, k);
+          g[n * G_SIZE + G_SURFACE]    = p.bed + p.thickness;
+          g[n * G_SIZE + G_TAUC]       = p.tauc;
+          g[n * G_SIZE + G_FLOATATION] = p.floatation;
+          g[n * G_SIZE + G_SEA_LEVEL]  = p.sea_level;
+          g[n * G_SIZE + G_HARDNESS]   = B[j][i][k];
+          ++n;
+        }
+      }
+    }
+  }
+  PetscCall(DMDAVecRestoreArrayRead(app->da2, app->P_local, &P));
+  PetscCallCeed(ceed, CeedVectorRestoreArray(*result, &g));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Create volume operators: the residual, its linearization, and the volume part of the
+ *  load vector (the driving stress or the forcing term of a manufactured solution).
+ */
+PetscErrorCode setup_volume(BlatterApp *app, const ElementLists &lists, CeedVector geometry, CeedVector load,
+                            CeedOperator *op_residual, CeedOperator *op_jacobian) {
+  PetscFunctionBeginUser;
+
+  CeedData *d    = app->ceed;
+  Ceed      ceed = d->ceed;
+  CeedInt   n    = (CeedInt)(lists.volume.size() / 8);
+
+  CeedElemRestriction restr_u, restr_x, restr_s, restr_B, restr_qdata;
+  CeedBasis           basis_u, basis_x, basis_1;
+  CeedVector          qdata;
+
+  PetscCall(create_restriction(ceed, lists.volume, 8, 2, 2, 0, d->n_nodes, &restr_u));
+  PetscCall(create_restriction(ceed, lists.volume, 8, 3, G_SIZE, G_X, d->n_nodes, &restr_x));
+  PetscCall(create_restriction(ceed, lists.volume, 8, 1, G_SIZE, G_SURFACE, d->n_nodes, &restr_s));
+  PetscCall(create_restriction(ceed, lists.volume, 8, 1, G_SIZE, G_HARDNESS, d->n_nodes, &restr_B));
+  PetscCall(create_strided_restriction(ceed, n, Q_volume, BLATTER_QDATA_VOLUME_SIZE, &restr_qdata));
+
+  // Q1 elements with the 2x2x2 Gaussian quadrature
+  PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 3, 2, 2, 2, CEED_GAUSS, &basis_u));
+  PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 3, 3, 2, 2, CEED_GAUSS, &basis_x));
+  PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 3, 1, 2, 2, CEED_GAUSS, &basis_1));
+
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)n * Q_volume * BLATTER_QDATA_VOLUME_SIZE, &qdata));
+
+  // quadrature data
+  {
+    CeedQFunction qf;
+    CeedOperator  op;
+    PetscCall(create_qfunction(ceed, blatter_qf_setup_volume, d->context, &qf));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "dx", 3 * 3, CEED_EVAL_GRAD));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "weight", 1, CEED_EVAL_WEIGHT));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "B", 1, CEED_EVAL_INTERP));
+    PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "qdata", BLATTER_QDATA_VOLUME_SIZE, CEED_EVAL_NONE));
+
+    PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, &op));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "dx", restr_x, basis_x, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "weight", CEED_ELEMRESTRICTION_NONE, basis_x, CEED_VECTOR_NONE));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "B", restr_B, basis_1, geometry));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "qdata", restr_qdata, CEED_BASIS_NONE, CEED_VECTOR_ACTIVE));
+
+    PetscCallCeed(ceed, CeedOperatorApply(op, geometry, qdata, CEED_REQUEST_IMMEDIATE));
+
+    PetscCallCeed(ceed, CeedOperatorDestroy(&op));
+    PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+  }
+
+  // residual
+  {
+    CeedQFunction qf;
+    PetscCall(create_qfunction(ceed, blatter_qf_residual, d->context, &qf));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "du", 2 * 3, CEED_EVAL_GRAD));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "qdata", BLATTER_QDATA_VOLUME_SIZE, CEED_EVAL_NONE));
+    PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "dv", 2 * 3, CEED_EVAL_GRAD));
+
+    PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, op_residual));
+    PetscCallCeed(ceed, CeedOperatorSetName(*op_residual, "volume residual"));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_residual, "du", restr_u, basis_u, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_residual, "qdata", restr_qdata, CEED_BASIS_NONE, qdata));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_residual, "dv", restr_u, basis_u, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+  }
+
+  // Jacobian: the current state is a passive input
+  {
+    CeedQFunction qf;
+    PetscCall(create_qfunction(ceed, blatter_qf_jacobian, d->context, &qf));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "ddu", 2 * 3, CEED_EVAL_GRAD));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "du", 2 * 3, CEED_EVAL_GRAD));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "qdata", BLATTER_QDATA_VOLUME_SIZE, CEED_EVAL_NONE));
+    PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "ddv", 2 * 3, CEED_EVAL_GRAD));
+
+    PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, op_jacobian));
+    PetscCallCeed(ceed, CeedOperatorSetName(*op_jacobian, "volume Jacobian"));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_jacobian, "ddu", restr_u, basis_u, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_jacobian, "du", restr_u, basis_u, d->state));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_jacobian, "qdata", restr_qdata, CEED_BASIS_NONE, qdata));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_jacobian, "ddv", restr_u, basis_u, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+  }
+
+  // load
+  if (app->problem->driving_stress) {
+    CeedQFunction qf;
+    CeedOperator  op;
+    PetscCall(create_qfunction(ceed, blatter_qf_driving_stress, d->context, &qf));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "ds", 3, CEED_EVAL_GRAD));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "qdata", BLATTER_QDATA_VOLUME_SIZE, CEED_EVAL_NONE));
+    PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "v", 2, CEED_EVAL_INTERP));
+
+    PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, &op));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "ds", restr_s, basis_1, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "qdata", restr_qdata, CEED_BASIS_NONE, qdata));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "v", restr_u, basis_u, CEED_VECTOR_ACTIVE));
+
+    PetscCallCeed(ceed, CeedOperatorApplyAdd(op, geometry, load, CEED_REQUEST_IMMEDIATE));
+
+    PetscCallCeed(ceed, CeedOperatorDestroy(&op));
+    PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+  } else {
+    // Manufactured solutions: evaluate the forcing term at quadrature points on the
+    // host and pass it to libCEED as data.
+    CeedElemRestriction restr_xq, restr_F;
+    CeedVector          xq, F;
+
+    PetscCall(create_strided_restriction(ceed, n, Q_volume, 3, &restr_xq));
+    PetscCall(create_strided_restriction(ceed, n, Q_volume, 2, &restr_F));
+    PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)n * Q_volume * 3, &xq));
+    PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)n * Q_volume * 2, &F));
+
+    // coordinates of quadrature points
+    {
+      CeedQFunction qf;
+      CeedOperator  op;
+      PetscCall(create_qfunction(ceed, blatter_qf_coordinates, nullptr, &qf));
+      PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "x", 3, CEED_EVAL_INTERP));
+      PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "xq", 3, CEED_EVAL_NONE));
+
+      PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, &op));
+      PetscCallCeed(ceed, CeedOperatorSetField(op, "x", restr_x, basis_x, CEED_VECTOR_ACTIVE));
+      PetscCallCeed(ceed, CeedOperatorSetField(op, "xq", restr_xq, CEED_BASIS_NONE, CEED_VECTOR_ACTIVE));
+
+      PetscCallCeed(ceed, CeedOperatorApply(op, geometry, xq, CEED_REQUEST_IMMEDIATE));
+
+      PetscCallCeed(ceed, CeedOperatorDestroy(&op));
+      PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+    }
+
+    {
+      const CeedScalar *x;
+      CeedScalar       *f;
+      PetscCallCeed(ceed, CeedVectorGetArrayRead(xq, CEED_MEM_HOST, &x));
+      PetscCallCeed(ceed, CeedVectorGetArrayWrite(F, CEED_MEM_HOST, &f));
+      for (CeedSize p = 0; p < (CeedSize)n * Q_volume; ++p) {
+        Vector2d value = app->problem->volume_source(x[3 * p + 0], x[3 * p + 1], x[3 * p + 2]);
+        f[2 * p + 0]   = value.u;
+        f[2 * p + 1]   = value.v;
+      }
+      PetscCallCeed(ceed, CeedVectorRestoreArray(F, &f));
+      PetscCallCeed(ceed, CeedVectorRestoreArrayRead(xq, &x));
+    }
+
+    {
+      CeedQFunction qf;
+      CeedOperator  op;
+      PetscCall(create_qfunction(ceed, blatter_qf_load, nullptr, &qf));
+      PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "F", 2, CEED_EVAL_NONE));
+      PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "qdata", BLATTER_QDATA_VOLUME_SIZE, CEED_EVAL_NONE));
+      PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "v", 2, CEED_EVAL_INTERP));
+
+      PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, &op));
+      PetscCallCeed(ceed, CeedOperatorSetField(op, "F", restr_F, CEED_BASIS_NONE, CEED_VECTOR_ACTIVE));
+      PetscCallCeed(ceed, CeedOperatorSetField(op, "qdata", restr_qdata, CEED_BASIS_NONE, qdata));
+      PetscCallCeed(ceed, CeedOperatorSetField(op, "v", restr_u, basis_u, CEED_VECTOR_ACTIVE));
+
+      PetscCallCeed(ceed, CeedOperatorApplyAdd(op, F, load, CEED_REQUEST_IMMEDIATE));
+
+      PetscCallCeed(ceed, CeedOperatorDestroy(&op));
+      PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+    }
+
+    PetscCallCeed(ceed, CeedVectorDestroy(&xq));
+    PetscCallCeed(ceed, CeedVectorDestroy(&F));
+    PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_xq));
+    PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_F));
+  }
+
+  // operators keep references to everything they need
+  PetscCallCeed(ceed, CeedVectorDestroy(&qdata));
+  PetscCallCeed(ceed, CeedBasisDestroy(&basis_u));
+  PetscCallCeed(ceed, CeedBasisDestroy(&basis_x));
+  PetscCallCeed(ceed, CeedBasisDestroy(&basis_1));
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_u));
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_x));
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_s));
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_B));
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_qdata));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Create basal sliding operators: the residual and its linearization. */
+PetscErrorCode setup_basal(BlatterApp *app, const ElementLists &lists, CeedVector geometry,
+                           CeedOperator *op_residual, CeedOperator *op_jacobian) {
+  PetscFunctionBeginUser;
+
+  CeedData *d    = app->ceed;
+  Ceed      ceed = d->ceed;
+  CeedInt   n    = (CeedInt)(lists.basal.size() / 4);
+
+  CeedElemRestriction restr_u, restr_x, restr_tf, restr_qdata;
+  CeedBasis           basis_u, basis_x, basis_tf;
+  CeedVector          qdata;
+
+  PetscCall(create_restriction(ceed, lists.basal, 4, 2, 2, 0, d->n_nodes, &restr_u));
+  PetscCall(create_restriction(ceed, lists.basal, 4, 3, G_SIZE, G_X, d->n_nodes, &restr_x));
+  // tauc and the floatation function are next to each other in the geometry vector
+  PetscCall(create_restriction(ceed, lists.basal, 4, 2, G_SIZE, G_TAUC, d->n_nodes, &restr_tf));
+  PetscCall(create_strided_restriction(ceed, n, Q_face, BLATTER_QDATA_BASAL_SIZE, &restr_qdata));
+
+  // Q1 quadrilaterals with the 2x2 Gaussian quadrature
+  PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 2, 2, 2, 2, CEED_GAUSS, &basis_u));
+  PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 2, 3, 2, 2, CEED_GAUSS, &basis_x));
+  PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 2, 2, 2, 2, CEED_GAUSS, &basis_tf));
+
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)n * Q_face * BLATTER_QDATA_BASAL_SIZE, &qdata));
+
+  // quadrature data
+  {
+    CeedQFunction qf;
+    CeedOperator  op;
+    PetscCall(create_qfunction(ceed, blatter_qf_setup_basal, d->context, &qf));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "dx", 3 * 2, CEED_EVAL_GRAD));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "weight", 1, CEED_EVAL_WEIGHT));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "tauc_f", 2, CEED_EVAL_INTERP));
+    PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "qdata", BLATTER_QDATA_BASAL_SIZE, CEED_EVAL_NONE));
+
+    PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, &op));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "dx", restr_x, basis_x, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "weight", CEED_ELEMRESTRICTION_NONE, basis_x, CEED_VECTOR_NONE));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "tauc_f", restr_tf, basis_tf, geometry));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "qdata", restr_qdata, CEED_BASIS_NONE, CEED_VECTOR_ACTIVE));
+
+    PetscCallCeed(ceed, CeedOperatorApply(op, geometry, qdata, CEED_REQUEST_IMMEDIATE));
+
+    PetscCallCeed(ceed, CeedOperatorDestroy(&op));
+    PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+  }
+
+  // residual
+  {
+    CeedQFunction qf;
+    PetscCall(create_qfunction(ceed, blatter_qf_basal_residual, d->context, &qf));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "u", 2, CEED_EVAL_INTERP));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "qdata", BLATTER_QDATA_BASAL_SIZE, CEED_EVAL_NONE));
+    PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "v", 2, CEED_EVAL_INTERP));
+
+    PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, op_residual));
+    PetscCallCeed(ceed, CeedOperatorSetName(*op_residual, "basal residual"));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_residual, "u", restr_u, basis_u, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_residual, "qdata", restr_qdata, CEED_BASIS_NONE, qdata));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_residual, "v", restr_u, basis_u, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+  }
+
+  // Jacobian
+  {
+    CeedQFunction qf;
+    PetscCall(create_qfunction(ceed, blatter_qf_basal_jacobian, d->context, &qf));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "du", 2, CEED_EVAL_INTERP));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "u", 2, CEED_EVAL_INTERP));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "qdata", BLATTER_QDATA_BASAL_SIZE, CEED_EVAL_NONE));
+    PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "dv", 2, CEED_EVAL_INTERP));
+
+    PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, op_jacobian));
+    PetscCallCeed(ceed, CeedOperatorSetName(*op_jacobian, "basal Jacobian"));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_jacobian, "du", restr_u, basis_u, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_jacobian, "u", restr_u, basis_u, d->state));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_jacobian, "qdata", restr_qdata, CEED_BASIS_NONE, qdata));
+    PetscCallCeed(ceed, CeedOperatorSetField(*op_jacobian, "dv", restr_u, basis_u, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+  }
+
+  PetscCallCeed(ceed, CeedVectorDestroy(&qdata));
+  PetscCallCeed(ceed, CeedBasisDestroy(&basis_u));
+  PetscCallCeed(ceed, CeedBasisDestroy(&basis_x));
+  PetscCallCeed(ceed, CeedBasisDestroy(&basis_tf));
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_u));
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_x));
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_tf));
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_qdata));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Add a Neumann term integrated over a set of faces to the load vector. */
+PetscErrorCode add_face_load(BlatterApp *app, const std::vector<CeedInt> &faces, LoadType type, CeedVector geometry,
+                             CeedVector load) {
+  PetscFunctionBeginUser;
+
+  CeedData *d    = app->ceed;
+  Ceed      ceed = d->ceed;
+  CeedInt   n    = (CeedInt)(faces.size() / 4);
+
+  if (n == 0) {
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+
+  CeedElemRestriction restr_u, restr_x, restr_qdata;
+  CeedBasis           basis_u, basis_x;
+  CeedVector          qdata;
+
+  PetscCall(create_restriction(ceed, faces, 4, 2, 2, 0, d->n_nodes, &restr_u));
+  PetscCall(create_restriction(ceed, faces, 4, 3, G_SIZE, G_X, d->n_nodes, &restr_x));
+  PetscCall(create_strided_restriction(ceed, n, Q_face, BLATTER_QDATA_FACE_SIZE, &restr_qdata));
+
+  PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 2, 2, 2, 2, CEED_GAUSS, &basis_u));
+  PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 2, 3, 2, 2, CEED_GAUSS, &basis_x));
+
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)n * Q_face * BLATTER_QDATA_FACE_SIZE, &qdata));
+
+  // quadrature data: weights and normals
+  {
+    CeedQFunction qf;
+    CeedOperator  op;
+    PetscCall(create_qfunction(ceed, blatter_qf_setup_face, d->context, &qf));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "dx", 3 * 2, CEED_EVAL_GRAD));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "weight", 1, CEED_EVAL_WEIGHT));
+    PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "qdata", BLATTER_QDATA_FACE_SIZE, CEED_EVAL_NONE));
+
+    PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, &op));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "dx", restr_x, basis_x, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "weight", CEED_ELEMRESTRICTION_NONE, basis_x, CEED_VECTOR_NONE));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "qdata", restr_qdata, CEED_BASIS_NONE, CEED_VECTOR_ACTIVE));
+
+    PetscCallCeed(ceed, CeedOperatorApply(op, geometry, qdata, CEED_REQUEST_IMMEDIATE));
+
+    PetscCallCeed(ceed, CeedOperatorDestroy(&op));
+    PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+  }
+
+  if (type == LOAD_OCEAN_PRESSURE) {
+    // "real" physics: a QFunction
+    CeedElemRestriction restr_s, restr_sea_level;
+    CeedBasis           basis_1;
+    CeedQFunction       qf;
+    CeedOperator        op;
+
+    PetscCall(create_restriction(ceed, faces, 4, 1, G_SIZE, G_SURFACE, d->n_nodes, &restr_s));
+    PetscCall(create_restriction(ceed, faces, 4, 1, G_SIZE, G_SEA_LEVEL, d->n_nodes, &restr_sea_level));
+    PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 2, 1, 2, 2, CEED_GAUSS, &basis_1));
+
+    PetscCall(create_qfunction(ceed, blatter_qf_ocean_pressure, d->context, &qf));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "x", 3, CEED_EVAL_INTERP));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "qdata", BLATTER_QDATA_FACE_SIZE, CEED_EVAL_NONE));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "s", 1, CEED_EVAL_INTERP));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "sea_level", 1, CEED_EVAL_INTERP));
+    PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "v", 2, CEED_EVAL_INTERP));
+
+    PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, &op));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "x", restr_x, basis_x, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "qdata", restr_qdata, CEED_BASIS_NONE, qdata));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "s", restr_s, basis_1, geometry));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "sea_level", restr_sea_level, basis_1, geometry));
+    PetscCallCeed(ceed, CeedOperatorSetField(op, "v", restr_u, basis_u, CEED_VECTOR_ACTIVE));
+
+    PetscCallCeed(ceed, CeedOperatorApplyAdd(op, geometry, load, CEED_REQUEST_IMMEDIATE));
+
+    PetscCallCeed(ceed, CeedOperatorDestroy(&op));
+    PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+    PetscCallCeed(ceed, CeedBasisDestroy(&basis_1));
+    PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_s));
+    PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_sea_level));
+  } else {
+    // Manufactured solutions: evaluate the load at quadrature points on the host.
+    CeedElemRestriction restr_xq, restr_F;
+    CeedVector          xq, F;
+
+    PetscCall(create_strided_restriction(ceed, n, Q_face, 3, &restr_xq));
+    PetscCall(create_strided_restriction(ceed, n, Q_face, 2, &restr_F));
+    PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)n * Q_face * 3, &xq));
+    PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)n * Q_face * 2, &F));
+
+    // coordinates of quadrature points
+    {
+      CeedQFunction qf;
+      CeedOperator  op;
+      PetscCall(create_qfunction(ceed, blatter_qf_coordinates, nullptr, &qf));
+      PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "x", 3, CEED_EVAL_INTERP));
+      PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "xq", 3, CEED_EVAL_NONE));
+
+      PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, &op));
+      PetscCallCeed(ceed, CeedOperatorSetField(op, "x", restr_x, basis_x, CEED_VECTOR_ACTIVE));
+      PetscCallCeed(ceed, CeedOperatorSetField(op, "xq", restr_xq, CEED_BASIS_NONE, CEED_VECTOR_ACTIVE));
+
+      PetscCallCeed(ceed, CeedOperatorApply(op, geometry, xq, CEED_REQUEST_IMMEDIATE));
+
+      PetscCallCeed(ceed, CeedOperatorDestroy(&op));
+      PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+    }
+
+    // Signs follow PISM: R += W * psi * F for the lateral term, R -= W * psi * F for
+    // top and bottom surfaces.
+    {
+      const Problem    &problem = *app->problem;
+      const CeedScalar *x, *q;
+      CeedScalar       *f;
+      PetscCallCeed(ceed, CeedVectorGetArrayRead(xq, CEED_MEM_HOST, &x));
+      PetscCallCeed(ceed, CeedVectorGetArrayRead(qdata, CEED_MEM_HOST, &q));
+      PetscCallCeed(ceed, CeedVectorGetArrayWrite(F, CEED_MEM_HOST, &f));
+      for (CeedSize p = 0; p < (CeedSize)n * Q_face; ++p) {
+        const double xx = x[3 * p + 0], yy = x[3 * p + 1], zz = x[3 * p + 2];
+        Vector2d     value;
+        switch (type) {
+        case LOAD_SURFACE:
+          value = -1.0 * problem.surface_load(xx, yy, zz);
+          break;
+        case LOAD_BASE:
+          value = -1.0 * problem.base_load(xx, yy, zz);
+          break;
+        default:
+          value = problem.lateral_load(xx, yy, zz, q[BLATTER_QDATA_FACE_SIZE * p + 1],
+                                       q[BLATTER_QDATA_FACE_SIZE * p + 2]);
+        }
+        f[2 * p + 0] = value.u;
+        f[2 * p + 1] = value.v;
+      }
+      PetscCallCeed(ceed, CeedVectorRestoreArray(F, &f));
+      PetscCallCeed(ceed, CeedVectorRestoreArrayRead(qdata, &q));
+      PetscCallCeed(ceed, CeedVectorRestoreArrayRead(xq, &x));
+    }
+
+    {
+      CeedQFunction qf;
+      CeedOperator  op;
+      PetscCall(create_qfunction(ceed, blatter_qf_load, nullptr, &qf));
+      PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "F", 2, CEED_EVAL_NONE));
+      PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "qdata", BLATTER_QDATA_FACE_SIZE, CEED_EVAL_NONE));
+      PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "v", 2, CEED_EVAL_INTERP));
+
+      PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, &op));
+      PetscCallCeed(ceed, CeedOperatorSetField(op, "F", restr_F, CEED_BASIS_NONE, CEED_VECTOR_ACTIVE));
+      PetscCallCeed(ceed, CeedOperatorSetField(op, "qdata", restr_qdata, CEED_BASIS_NONE, qdata));
+      PetscCallCeed(ceed, CeedOperatorSetField(op, "v", restr_u, basis_u, CEED_VECTOR_ACTIVE));
+
+      PetscCallCeed(ceed, CeedOperatorApplyAdd(op, F, load, CEED_REQUEST_IMMEDIATE));
+
+      PetscCallCeed(ceed, CeedOperatorDestroy(&op));
+      PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+    }
+
+    PetscCallCeed(ceed, CeedVectorDestroy(&xq));
+    PetscCallCeed(ceed, CeedVectorDestroy(&F));
+    PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_xq));
+    PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_F));
+  }
+
+  PetscCallCeed(ceed, CeedVectorDestroy(&qdata));
+  PetscCallCeed(ceed, CeedBasisDestroy(&basis_u));
+  PetscCallCeed(ceed, CeedBasisDestroy(&basis_x));
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_u));
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_x));
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_qdata));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Create vectors describing Dirichlet boundary conditions and ice-free nodes. */
+PetscErrorCode setup_boundary_conditions(BlatterApp *app) {
+  PetscFunctionBeginUser;
+
+  const Config &c = app->config;
+  CeedData     *d = app->ceed;
+
+  PetscCall(DMCreateGlobalVector(app->da, &d->mask));
+  PetscCall(VecDuplicate(d->mask, &d->not_mask));
+  PetscCall(VecDuplicate(d->mask, &d->bc));
+  PetscCall(VecDuplicate(d->mask, &d->load));
+  PetscCall(VecDuplicate(d->mask, &d->work));
+  PetscCall(DMCreateLocalVector(app->da, &d->mask_local));
+  PetscCall(VecDuplicate(d->mask_local, &d->bc_local));
+  PetscCall(VecDuplicate(d->mask_local, &d->X_local));
+  PetscCall(VecDuplicate(d->mask_local, &d->Y_local));
+
+  DMDALocalInfo info;
+  PetscCall(DMDAGetLocalInfo(app->da, &info));
+  info = grid_transpose(info);
+
+  Parameters **P;
+  Vector2d  ***mask, ***bc;
+  PetscCall(DMDAVecGetArrayRead(app->da2, app->P_local, &P));
+  PetscCall(DMDAVecGetArray(app->da, d->mask, &mask));
+  PetscCall(DMDAVecGetArray(app->da, d->bc, &bc));
+  for (PetscInt j = info.ys; j < info.ys + info.ym; j++) {
+    for (PetscInt i = info.xs; i < info.xs + info.xm; i++) {
+      for (PetscInt k = info.zs; k < info.zs + info.zm; k++) {
+        mask[j][i][k] = 1.0; // STORAGE_ORDER
+        bc[j][i][k]   = 0.0;
+
+        if ((int)P[j][i].node_type == NODE_EXTERIOR) {
+          // ice-free: zero velocity
+          mask[j][i][k] = 0.0;
+        } else if (app->problem->dirichlet_node(i, j, k)) {
+          double xx = c.x_min + i * c.dx, yy = c.y_min + j * c.dy,
+                 zz = grid_z(P[j][i].bed, P[j][i].thickness, info.mz, k);
+
+          mask[j][i][k] = 0.0;
+          bc[j][i][k]   = app->problem->u_bc(xx, yy, zz);
+        }
+      }
+    }
+  }
+  PetscCall(DMDAVecRestoreArray(app->da, d->bc, &bc));
+  PetscCall(DMDAVecRestoreArray(app->da, d->mask, &mask));
+  PetscCall(DMDAVecRestoreArrayRead(app->da2, app->P_local, &P));
+
+  PetscCall(VecSet(d->not_mask, 1.0));
+  PetscCall(VecAXPY(d->not_mask, -1.0, d->mask));
+
+  PetscCall(DMGlobalToLocal(app->da, d->mask, INSERT_VALUES, d->mask_local));
+  PetscCall(DMGlobalToLocal(app->da, d->bc, INSERT_VALUES, d->bc_local));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Compute the sparsity pattern of the Jacobian in the COO format.
+ *
+ * libCEED provides row and column indices of entries of all element matrices using the
+ * numbering of the L-vector (here: a DMDA local vector). We map them to PETSc's global
+ * numbering, drop rows and columns of prescribed nodes (PETSc ignores entries with
+ * negative indices) and append one diagonal entry for each prescribed degree of freedom.
+ */
+PetscErrorCode setup_coo(BlatterApp *app) {
+  PetscFunctionBeginUser;
+
+  CeedData *d    = app->ceed;
+  Ceed      ceed = d->ceed;
+
+  ISLocalToGlobalMapping ltog;
+  PetscCall(DMGetLocalToGlobalMapping(app->da, &ltog));
+
+  const PetscScalar *mask;
+  PetscCall(VecGetArrayRead(d->mask_local, &mask));
+
+  if (d->op_jacobian != nullptr) {
+    CeedSize n_entries = 0;
+    CeedInt *rows = nullptr, *cols = nullptr;
+    PetscCallCeed(ceed, CeedOperatorLinearAssembleSymbolic(d->op_jacobian, &n_entries, &rows, &cols));
+
+    d->coo_ceed_size = (PetscCount)n_entries;
+    d->coo_i.resize(n_entries);
+    d->coo_j.resize(n_entries);
+
+    for (CeedSize k = 0; k < n_entries; ++k) {
+      d->coo_i[k] = rows[k];
+      d->coo_j[k] = cols[k];
+    }
+    PetscCall(ISLocalToGlobalMappingApply(ltog, (PetscInt)n_entries, d->coo_i.data(), d->coo_i.data()));
+    PetscCall(ISLocalToGlobalMappingApply(ltog, (PetscInt)n_entries, d->coo_j.data(), d->coo_j.data()));
+
+    for (CeedSize k = 0; k < n_entries; ++k) {
+      if (mask[rows[k]] == 0.0 or mask[cols[k]] == 0.0) {
+        d->coo_i[k] = -1;
+        d->coo_j[k] = -1;
+      }
+    }
+
+    free(rows);
+    free(cols);
+  }
+
+  // the diagonal at prescribed nodes owned by this rank
+  {
+    DMDALocalInfo info;
+    PetscCall(DMDAGetLocalInfo(app->da, &info));
+    info = grid_transpose(info);
+
+    for (PetscInt j = info.ys; j < info.ys + info.ym; j++) {
+      for (PetscInt i = info.xs; i < info.xs + info.xm; i++) {
+        for (PetscInt k = info.zs; k < info.zs + info.zm; k++) {
+          for (PetscInt c = 0; c < 2; ++c) {
+            // STORAGE_ORDER
+            PetscInt local = 2 * (((j - info.gys) * info.gxm + (i - info.gxs)) * info.gzm + (k - info.gzs)) + c;
+            if (mask[local] == 0.0) {
+              PetscInt global;
+              PetscCall(ISLocalToGlobalMappingApply(ltog, 1, &local, &global));
+              d->coo_i.push_back(global);
+              d->coo_j.push_back(global);
+            }
+          }
+        }
+      }
+    }
+  }
+  PetscCall(VecRestoreArrayRead(d->mask_local, &mask));
+
+  d->coo_size = (PetscCount)d->coo_i.size();
+
+  // CeedVector does not allow zero length
+  CeedSize length = std::max((CeedSize)d->coo_size, (CeedSize)1);
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, length, &d->coo_values));
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, length, &d->coo_ones));
+  {
+    CeedScalar *ones;
+    PetscCallCeed(ceed, CeedVectorSetValue(d->coo_ones, 0.0));
+    PetscCallCeed(ceed, CeedVectorGetArray(d->coo_ones, CEED_MEM_HOST, &ones));
+    for (PetscCount k = d->coo_ceed_size; k < d->coo_size; ++k) {
+      ones[k] = 1.0;
+    }
+    PetscCallCeed(ceed, CeedVectorRestoreArray(d->coo_ones, &ones));
+  }
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+} // end of the anonymous namespace
+
+/*! Apply a libCEED operator to a PETSc local vector. Vectors can be on a GPU. */
+PetscErrorCode ceed_apply(CeedData *d, CeedOperator op, Vec X_local, Vec Y_local) {
+  PetscFunctionBeginUser;
+  PetscMemType       x_mem_type, y_mem_type;
+  const PetscScalar *x;
+  PetscScalar       *y;
+
+  PetscCall(VecGetArrayReadAndMemType(X_local, &x, &x_mem_type));
+  PetscCall(VecGetArrayWriteAndMemType(Y_local, &y, &y_mem_type));
+
+  PetscCallCeed(d->ceed, CeedVectorSetArray(d->x, ceed_mem_type(x_mem_type), CEED_USE_POINTER, (CeedScalar *)x));
+  PetscCallCeed(d->ceed, CeedVectorSetArray(d->y, ceed_mem_type(y_mem_type), CEED_USE_POINTER, y));
+
+  PetscCallCeed(d->ceed, CeedOperatorApply(op, d->x, d->y, CEED_REQUEST_IMMEDIATE));
+
+  PetscCallCeed(d->ceed, CeedVectorTakeArray(d->x, ceed_mem_type(x_mem_type), NULL));
+  PetscCallCeed(d->ceed, CeedVectorTakeArray(d->y, ceed_mem_type(y_mem_type), NULL));
+
+  PetscCall(VecRestoreArrayReadAndMemType(X_local, &x));
+  PetscCall(VecRestoreArrayWriteAndMemType(Y_local, &y));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Create a local vector from a global one, replacing values at prescribed nodes with
+ *  boundary values.
+ */
+PetscErrorCode ceed_apply_bc(BlatterApp *app, Vec X, Vec X_local) {
+  PetscFunctionBeginUser;
+  PetscCall(DMGlobalToLocal(app->da, X, INSERT_VALUES, X_local));
+  PetscCall(VecPointwiseMult(X_local, X_local, app->ceed->mask_local));
+  PetscCall(VecAXPY(X_local, 1.0, app->ceed->bc_local));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*!
+ * Compute the residual using libCEED.
+ *
+ *   F = M (A(M x + b) + L) + (I - M) (x - b)
+ *
+ * where A is the libCEED operator, L is the load vector, M is the mask (zero at
+ * prescribed nodes) and b contains boundary values.
+ */
+PetscErrorCode ceed_function(SNES snes, Vec X, Vec F, void *ctx) {
+  (void)snes;
+  PetscFunctionBeginUser;
+
+  BlatterApp *app = (BlatterApp *)ctx;
+  CeedData   *d   = app->ceed;
+
+  PetscCall(ceed_apply_bc(app, X, d->X_local));
+
+  if (d->op_residual != nullptr) {
+    PetscCall(ceed_apply(d, d->op_residual, d->X_local, d->Y_local));
+  } else {
+    PetscCall(VecZeroEntries(d->Y_local));
+  }
+
+  PetscCall(VecZeroEntries(F));
+  PetscCall(DMLocalToGlobal(app->da, d->Y_local, ADD_VALUES, F));
+  PetscCall(VecAXPY(F, 1.0, d->load));
+  PetscCall(VecPointwiseMult(F, F, d->mask));
+
+  // prescribed nodes
+  PetscCall(VecWAXPY(d->work, -1.0, d->bc, X));
+  PetscCall(VecPointwiseMult(d->work, d->work, d->not_mask));
+  PetscCall(VecAXPY(F, 1.0, d->work));
+
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
+  PetscFunctionBeginUser;
+
+  PetscCheck(sizeof(CeedScalar) == sizeof(PetscScalar), app->comm, PETSC_ERR_SUP,
+             "CeedScalar and PetscScalar have to be the same type");
+
+  CeedData *d = new CeedData;
+  app->ceed   = d;
+
+  PetscCheck(CeedInit(resource, &d->ceed) == CEED_ERROR_SUCCESS, app->comm, PETSC_ERR_LIB,
+             "failed to initialize libCEED with the resource %s", resource);
+  Ceed ceed = d->ceed;
+
+  {
+    DMDALocalInfo info;
+    PetscCall(DMDAGetLocalInfo(app->da, &info));
+    d->n_nodes = info.gxm * info.gym * info.gzm;
+  }
+
+  // parameters of pointwise physics
+  {
+    PetscCallCeed(ceed, CeedQFunctionContextCreate(ceed, &d->context));
+    PetscCallCeed(ceed, CeedQFunctionContextSetData(d->context, CEED_MEM_HOST, CEED_COPY_VALUES, sizeof(BlatterContext),
+                                                    &app->physics));
+    PetscCallCeed(ceed, CeedQFunctionContextRegisterDouble(d->context, "newton", offsetof(BlatterContext, newton), 1,
+                                                           "1: Newton linearization, 0: Picard"));
+    PetscCallCeed(ceed, CeedQFunctionContextRegisterDouble(d->context, "viscosity_eps",
+                                                           offsetof(BlatterContext, viscosity_eps), 1,
+                                                           "viscosity regularization"));
+  }
+
+  PetscCall(setup_boundary_conditions(app));
+
+  CeedSize size = (CeedSize)2 * d->n_nodes;
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, size, &d->x));
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, size, &d->y));
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, size, &d->state));
+  PetscCallCeed(ceed, CeedVectorSetValue(d->state, 0.0));
+
+  ElementLists lists;
+  PetscCall(create_element_lists(app, lists));
+
+  d->n_elements = lists.volume.size() / 8;
+  d->n_basal    = lists.basal.size() / 4;
+  d->n_top      = lists.top.size() / 4;
+  d->n_lateral  = lists.lateral.size() / 4;
+
+  CeedVector geometry, load;
+  PetscCall(create_geometry(app, &geometry));
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, size, &load));
+  PetscCallCeed(ceed, CeedVectorSetValue(load, 0.0));
+
+  if (d->n_elements > 0) {
+    const Problem &problem = *app->problem;
+
+    CeedOperator volume_residual, volume_jacobian;
+    PetscCall(setup_volume(app, lists, geometry, load, &volume_residual, &volume_jacobian));
+
+    PetscCallCeed(ceed, CeedOperatorCreateComposite(ceed, &d->op_residual));
+    PetscCallCeed(ceed, CeedOperatorCreateComposite(ceed, &d->op_jacobian));
+    PetscCallCeed(ceed, CeedOperatorCompositeAddSub(d->op_residual, volume_residual));
+    PetscCallCeed(ceed, CeedOperatorCompositeAddSub(d->op_jacobian, volume_jacobian));
+    PetscCallCeed(ceed, CeedOperatorDestroy(&volume_residual));
+    PetscCallCeed(ceed, CeedOperatorDestroy(&volume_jacobian));
+
+    if (problem.sliding and d->n_basal > 0) {
+      CeedOperator basal_residual, basal_jacobian;
+      PetscCall(setup_basal(app, lists, geometry, &basal_residual, &basal_jacobian));
+      PetscCallCeed(ceed, CeedOperatorCompositeAddSub(d->op_residual, basal_residual));
+      PetscCallCeed(ceed, CeedOperatorCompositeAddSub(d->op_jacobian, basal_jacobian));
+      PetscCallCeed(ceed, CeedOperatorDestroy(&basal_residual));
+      PetscCallCeed(ceed, CeedOperatorDestroy(&basal_jacobian));
+    }
+
+    PetscCallCeed(ceed, CeedOperatorGetContextFieldLabel(d->op_jacobian, "newton", &d->newton_label));
+
+    // Neumann terms
+    if (problem.has_base_load) {
+      PetscCall(add_face_load(app, lists.basal, LOAD_BASE, geometry, load));
+    }
+    if (problem.has_surface_load) {
+      PetscCall(add_face_load(app, lists.top, LOAD_SURFACE, geometry, load));
+    }
+    if (problem.ocean_pressure) {
+      PetscCall(add_face_load(app, lists.lateral, LOAD_OCEAN_PRESSURE, geometry, load));
+    }
+    if (problem.has_lateral_load) {
+      PetscCall(add_face_load(app, lists.lateral, LOAD_LATERAL, geometry, load));
+    }
+  }
+
+  // convert the load vector to a PETSc global vector
+  {
+    const CeedScalar *from;
+    PetscScalar      *to;
+    PetscCallCeed(ceed, CeedVectorGetArrayRead(load, CEED_MEM_HOST, &from));
+    PetscCall(VecGetArrayWrite(d->Y_local, &to));
+    for (CeedSize k = 0; k < size; ++k) {
+      to[k] = from[k];
+    }
+    PetscCall(VecRestoreArrayWrite(d->Y_local, &to));
+    PetscCallCeed(ceed, CeedVectorRestoreArrayRead(load, &from));
+
+    PetscCall(VecZeroEntries(d->load));
+    PetscCall(DMLocalToGlobal(app->da, d->Y_local, ADD_VALUES, d->load));
+  }
+
+  PetscCallCeed(ceed, CeedVectorDestroy(&geometry));
+  PetscCallCeed(ceed, CeedVectorDestroy(&load));
+
+  PetscCall(setup_coo(app));
+
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode ceed_report(BlatterApp *app) {
+  PetscFunctionBeginUser;
+  CeedData *d = app->ceed;
+
+  const char *resource;
+  PetscCallCeed(d->ceed, CeedGetResource(d->ceed, &resource));
+
+  PetscInt local[4] = { d->n_elements, d->n_basal, d->n_top, d->n_lateral }, global[4];
+  PetscCallMPI(MPI_Allreduce(local, global, 4, MPIU_INT, MPI_SUM, app->comm));
+
+  PetscCall(PetscPrintf(app->comm,
+                        "libCEED: resource %s, %d elements, faces in face operators: %d basal, %d top, %d lateral\n",
+                        resource, (int)global[0], (int)global[1], (int)global[2], (int)global[3]));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode ceed_get_masks(BlatterApp *app, Vec *free, Vec *prescribed) {
+  PetscFunctionBeginUser;
+  *free       = app->ceed->mask;
+  *prescribed = app->ceed->not_mask;
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode ceed_destroy(BlatterApp *app) {
+  PetscFunctionBeginUser;
+  CeedData *d = app->ceed;
+
+  PetscCall(VecDestroy(&d->X_local));
+  PetscCall(VecDestroy(&d->Y_local));
+  PetscCall(VecDestroy(&d->work));
+  PetscCall(VecDestroy(&d->mask));
+  PetscCall(VecDestroy(&d->not_mask));
+  PetscCall(VecDestroy(&d->bc));
+  PetscCall(VecDestroy(&d->mask_local));
+  PetscCall(VecDestroy(&d->bc_local));
+  PetscCall(VecDestroy(&d->load));
+
+  CeedVectorDestroy(&d->coo_values);
+  CeedVectorDestroy(&d->coo_ones);
+  CeedVectorDestroy(&d->x);
+  CeedVectorDestroy(&d->y);
+  CeedVectorDestroy(&d->state);
+  CeedOperatorDestroy(&d->op_residual);
+  CeedOperatorDestroy(&d->op_jacobian);
+  CeedQFunctionContextDestroy(&d->context);
+  CeedDestroy(&d->ceed);
+
+  delete d;
+  app->ceed = nullptr;
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
