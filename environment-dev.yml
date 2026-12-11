@@ -42,6 +42,15 @@ dependencies:
   - sphinx
   - sphinxcontrib-bibtex
   # Python / analysis
+  - cffi
+  - numpy
   - pip
   - pip:
       - -r requirements.txt
+      # libCEED is not on conda-forge. Build it from source: PyPI has only
+      # CPU-only Linux wheels, and a source build compiles the CUDA backends
+      # when CUDA_DIR points to a CUDA toolkit, e.g.
+      #   CUDA_DIR=/usr/local/cuda PIP_NO_CACHE_DIR=1 mamba env create -f environment-dev.yml
+      # Source distributions older than 1.1.2.post1 lack the C sources.
+      - --no-binary=libceed
+      - libceed>=1.1.2.post1
