@@ -66,6 +66,8 @@ PetscErrorCode ceed_mult(Mat A, Vec dX, Vec Y) {
 
 } // end of the anonymous namespace
 
+KeptMatrix kept_matrix;
+
 /*!
  * Create matrices used by the libCEED path: `J` is the assembled Jacobian, `A` is either
  * a matrix-free operator (if `matrix_free` is set) or another reference to `J`.
@@ -76,15 +78,32 @@ PetscErrorCode ceed_create_matrices(BlatterApp *app, PetscBool matrix_free, Mat 
 
   // DMCreateMatrix() gives us the right type (-bp_dm_mat_type), sizes and parallel layout;
   // the sparsity pattern comes from libCEED.
-  PetscCall(DMSetMatrixPreallocateSkip(app->da, PETSC_TRUE));
-  PetscCall(DMCreateMatrix(app->da, J));
-  PetscCall(DMSetMatrixPreallocateSkip(app->da, PETSC_FALSE));
-  {
-    // MatSetPreallocationCOO() is allowed to modify its arguments
-    std::vector<PetscInt> coo_i = d->coo_i, coo_j = d->coo_j;
-    PetscCall(MatSetPreallocationCOO(*J, d->coo_size, coo_i.data(), coo_j.data()));
+  if (d->pattern_kept) {
+    // -keep_matrix: the matrix created for the previous setup has the same pattern
+    *J = kept_matrix.J;
+    PetscCall(PetscObjectReference((PetscObject)*J));
+  } else {
+    PetscCall(DMSetMatrixPreallocateSkip(app->da, PETSC_TRUE));
+    PetscCall(DMCreateMatrix(app->da, J));
+    PetscCall(DMSetMatrixPreallocateSkip(app->da, PETSC_FALSE));
+    {
+      // MatSetPreallocationCOO() is allowed to modify its arguments
+      std::vector<PetscInt> coo_i = d->coo_i, coo_j = d->coo_j;
+      PetscCall(MatSetPreallocationCOO(*J, d->coo_size, coo_i.data(), coo_j.data()));
+    }
+    PetscCall(MatSetOption(*J, MAT_SYMMETRIC, PETSC_TRUE));
+
+    PetscBool keep = PETSC_FALSE;
+    PetscCall(PetscOptionsGetBool(NULL, NULL, "-keep_matrix", &keep, NULL));
+    if (keep) {
+      PetscCall(MatDestroy(&kept_matrix.J));
+      kept_matrix.J = *J;
+      PetscCall(PetscObjectReference((PetscObject)*J));
+      kept_matrix.signature     = d->pattern_signature;
+      kept_matrix.coo_ceed_size = d->coo_ceed_size;
+      kept_matrix.coo_size      = d->coo_size;
+    }
   }
-  PetscCall(MatSetOption(*J, MAT_SYMMETRIC, PETSC_TRUE));
 
   if (matrix_free) {
     Vec      X;

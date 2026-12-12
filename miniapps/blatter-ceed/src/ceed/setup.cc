@@ -32,6 +32,7 @@
  */
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <string>
@@ -854,7 +855,11 @@ PetscErrorCode setup_coo(BlatterApp *app) {
   const PetscScalar *mask;
   PetscCall(VecGetArrayRead(d->mask_local, &mask));
 
-  if (d->op_jacobian != nullptr) {
+  if (d->pattern_kept) {
+    // -keep_matrix: the pattern is the one of the matrix we have already. Entries are
+    // needed to create a matrix, so there is nothing to compute.
+    d->coo_ceed_size = kept_matrix.coo_ceed_size;
+  } else if (d->op_jacobian != nullptr) {
     CeedSize n_entries = 0;
     CeedInt *rows = nullptr, *cols = nullptr;
     PetscCallCeed(ceed, CeedOperatorLinearAssembleSymbolic(d->op_jacobian, &n_entries, &rows, &cols));
@@ -882,7 +887,7 @@ PetscErrorCode setup_coo(BlatterApp *app) {
   }
 
   // the diagonal at prescribed nodes owned by this rank
-  {
+  if (not d->pattern_kept) {
     DMDALocalInfo info;
     PetscCall(DMDAGetLocalInfo(app->da, &info));
     info = grid_transpose(info);
@@ -906,7 +911,7 @@ PetscErrorCode setup_coo(BlatterApp *app) {
   }
   PetscCall(VecRestoreArrayRead(d->mask_local, &mask));
 
-  d->coo_size = (PetscCount)d->coo_i.size();
+  d->coo_size = d->pattern_kept ? kept_matrix.coo_size : (PetscCount)d->coo_i.size();
 
   // CeedVector does not allow zero length
   CeedSize length = std::max((CeedSize)d->coo_size, (CeedSize)1);
@@ -926,6 +931,53 @@ PetscErrorCode setup_coo(BlatterApp *app) {
 
 //! the Ceed object kept by ceed_destroy(app, true)
 Ceed saved_ceed = nullptr;
+
+/*! Add `n` bytes to a hash (FNV-1a). */
+PetscInt64 hash_bytes(PetscInt64 hash, const void *data, size_t n) {
+  const unsigned char *bytes = (const unsigned char *)data;
+  uint64_t             h     = (uint64_t)hash;
+  for (size_t k = 0; k < n; ++k) {
+    h ^= bytes[k];
+    h *= 1099511628211ULL;
+  }
+  return (PetscInt64)h;
+}
+
+/*! A hash of everything that determines the COO pattern of the Jacobian: lists of
+ *  elements and faces and the set of prescribed nodes.
+ *
+ * Sets `d->pattern_signature` and `d->pattern_kept` (collective: all ranks have to have
+ * the pattern they had before).
+ */
+PetscErrorCode check_pattern(BlatterApp *app, const ElementLists &lists) {
+  PetscFunctionBeginUser;
+  CeedData *d = app->ceed;
+
+  PetscInt64 hash = (PetscInt64)1469598103934665603ULL;
+  for (const std::vector<CeedInt> *list :
+       { &lists.volume, &lists.basal, &lists.top, &lists.lateral, &lists.basal_margin, &lists.lateral_margin }) {
+    size_t n = list->size();
+    hash     = hash_bytes(hash, &n, sizeof(n));
+    hash     = hash_bytes(hash, list->data(), n * sizeof(CeedInt));
+  }
+  {
+    const PetscScalar *mask;
+    PetscInt           n;
+    PetscCall(VecGetLocalSize(d->mask_local, &n));
+    PetscCall(VecGetArrayRead(d->mask_local, &mask));
+    hash = hash_bytes(hash, mask, (size_t)n * sizeof(PetscScalar));
+    PetscCall(VecRestoreArrayRead(d->mask_local, &mask));
+  }
+  d->pattern_signature = hash;
+
+  PetscBool keep = PETSC_FALSE;
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-keep_matrix", &keep, NULL));
+
+  PetscMPIInt same = (keep and kept_matrix.J != nullptr and kept_matrix.signature == hash) ? 1 : 0, all_same = 0;
+  PetscCallMPI(MPI_Allreduce(&same, &all_same, 1, MPI_INT, MPI_LAND, app->comm));
+  d->pattern_kept = all_same != 0;
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
 
 //! time since `*t`; resets `*t`
 double elapsed(PetscLogDouble *t) {
@@ -1058,6 +1110,7 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
 
   ElementLists lists;
   PetscCall(create_element_lists(app, lists));
+  PetscCall(check_pattern(app, lists));
 
   d->n_elements = lists.volume.size() / 8;
   d->n_basal    = lists.basal.size() / 4;
@@ -1200,6 +1253,9 @@ PetscErrorCode ceed_report_setup_times(BlatterApp *app) {
                         total, t[CeedData::SETUP_BC], t[CeedData::SETUP_LISTS], t[CeedData::SETUP_GEOMETRY],
                         t[CeedData::SETUP_VOLUME], t[CeedData::SETUP_BASAL], t[CeedData::SETUP_LOADS],
                         t[CeedData::SETUP_COO]));
+  if (app->ceed->pattern_kept) {
+    PetscCall(PetscPrintf(app->comm, "  (the sparsity pattern did not change: kept the matrix)\n"));
+  }
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -1225,6 +1281,10 @@ PetscErrorCode ceed_destroy(BlatterApp *app, bool keep_ceed) {
   CeedOperatorDestroy(&d->op_residual);
   CeedOperatorDestroy(&d->op_jacobian);
   CeedQFunctionContextDestroy(&d->context);
+  if (not keep_ceed) {
+    // see -keep_matrix
+    PetscCall(MatDestroy(&kept_matrix.J));
+  }
   if (keep_ceed) {
     saved_ceed = d->ceed;
   } else {

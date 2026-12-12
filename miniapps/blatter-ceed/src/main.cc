@@ -36,6 +36,8 @@ static const char help[] =
     "  -benchmark <N>      time N residual and N Jacobian evaluations instead of solving\n"
     "  -time_steps <N>     emulate N time steps: repeat the setup (libCEED objects, matrices,\n"
     "                      solver) and the solve N times and report where the time goes\n"
+    "  -keep_matrix        with -time_steps: keep the Jacobian matrix if its sparsity pattern\n"
+    "                      (lists of elements and faces, prescribed nodes) did not change\n"
     "  -fix_level_block_sizes <b>  set block sizes of coarse-level operators of PCMG (default:\n"
     "                      true; works around a PETSc issue with GPU matrices)\n"
     "  -o <file>           save the solution (PETSc binary Vec, natural ordering)\n"

@@ -25,6 +25,7 @@
 #   STEPS    emulate this many time steps (-time_steps): the setup (libCEED objects,
 #            matrix, solver) and the solve are repeated, and the time spent in each part
 #            is reported for each step. The first step includes one-time costs.
+#            EXTRA="-keep_matrix" keeps the matrix if its sparsity pattern did not change.
 #   EXTRA    additional options
 #   ASSEMBLY "ceed" (default) or "native" (CPU only; uses re-discretized coarse operators
 #            unless EXTRA contains "-bp_pc_mg_galerkin both")
@@ -139,7 +140,7 @@ for c in $CONFIGS; do
   echo
   echo "== $c"
   if grep -q "^Blatter solver" "$log"; then
-    grep -E "^Blatter solver|^Time \(sec\):|^Option left|^time step|^  (libCEED setup|matrix \(COO\)|solver objects|first residual|first Jacobian|\(again:|solve) |^ +volume operators" "$log"
+    grep -E "^Blatter solver|^Time \(sec\):|^Option left|^time step|^  (libCEED setup|matrix \(COO\)|solver objects|first residual|first Jacobian|\(again:|\(the sparsity|solve) |^ +volume operators" "$log"
     # event name, count, time and (on GPUs) the last 7 columns: GPU Mflop/s,
     # CpuToGpu count and size (MB), GpuToCpu count and size (MB), GPU %F
     grep -E "^($events) " "$log" | awk -v gpu="$TARGET" '{

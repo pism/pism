@@ -233,6 +233,7 @@ Options (see also `./build/blatter -help`):
 | `-jacobian_mf` | libCEED: apply the Jacobian matrix-free (the assembled matrix is used to build the preconditioner) |
 | `-picard` | Picard linearization instead of Newton's method |
 | `-time_steps N` | emulate N time steps: repeat the setup (libCEED objects, matrix, solver) and the solve, and report the time spent in each part (see `STEPS` in `scripts/solve-bench.sh`) |
+| `-keep_matrix` | with `-time_steps`: keep the Jacobian matrix (and skip the computation of its sparsity pattern) if the lists of elements and faces and the set of prescribed nodes did not change |
 | `-verify`, `-verify_only` | compare operators of the two paths at a random state |
 | `-o file` | save the solution (PETSc binary, natural ordering, shape `(My, Mx, Mz, 2)`) |
 | `-bp_...` | solver options with the same prefix as in PISM, e.g. `-bp_pc_type mg -bp_pc_mg_levels 2` |

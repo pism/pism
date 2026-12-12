@@ -507,9 +507,9 @@ iterations (SNES 11, KSP 81):
 | the solve (from zero velocity) | 4.2 s |
 
 - **The setup takes twice as long as the solve** (8.4 s versus 4.2 s), and three quarters
-  of it is the creation of the matrix, which runs on the host. Keeping the matrix (and
-  the sparsity pattern libCEED computes) while the set of icy elements is unchanged is
-  the most important optimization of a GPU port, ahead of anything in the solver.
+  of it is the creation of the matrix, which runs on the host. Not re-creating the
+  matrix (see below) is the most important optimization of a GPU port, ahead of
+  anything in the solver.
 - New operators cost about 0.04 s (residual) and 0.25 s (Jacobian) at their first use,
   in every step. The second number includes the copy of the Jacobian to the host (about
   0.1 s, item 16 of section 5). So libCEED does not spend seconds re-compiling kernels
@@ -518,6 +518,34 @@ iterations (SNES 11, KSP 81):
   host has to follow the assembly that precedes the first `MatPtAP()`. With an earlier
   assembly copied and a second one (with the same values) not, the first linear solve
   did not converge. See `ceed_sync_next_assembly()`.
+**Keeping the matrix.** The COO pattern (the list of entries libCEED computes, in its
+order) is determined by the lists of elements and faces in the operators and by the set
+of prescribed nodes. `-keep_matrix` compares a hash of these to the one of the previous
+setup and, if they agree, keeps the matrix and skips
+`CeedOperatorLinearAssembleSymbolic()`, `DMCreateMatrix()` and
+`MatSetPreallocationCOO()`. On the GPU, 200 x 200 x 10 nodes, time per step (steps 2 and
+3; iteration counts do not change):
+
+| | ISMIP-HOM C | marine (`-bp_mg_coarse_pc_gamg_agg_nsmooths 0`) |
+|---|---|---|
+| matrix re-created | 13.0 s (libCEED setup 1.8 s, matrix 6.6 s, solve 4.15 s) | 8.7 s (1.9 s, 4.25 s, 2.2 s) |
+| `-keep_matrix` | 5.3 s (libCEED setup 0.75 s, matrix 0 s, solve 4.14 s) | 3.5 s |
+
+- A step is 2.4 to 2.5 times faster, and the solve is now about 80% of it. (On one CPU
+  core, 100 x 100 x 10 nodes: 13.4 s -> 11.9 s and 6.75 s -> 5.77 s.)
+- This is the best case: the geometry does not change in this test, so every step after
+  the first one keeps the matrix. In a model run a change of the ice-covered area or a
+  face moving between the lists for the two quadratures (grounding line, calving front)
+  changes the pattern as defined here, although most of the matrix stays the same.
+- A port should therefore go one step further: create the matrix once for all elements
+  of the grid (as PISM does now, using the stencil of the DMDA) and scatter the values
+  libCEED computes for the current elements into that list of entries (a map with one
+  offset per element, computed on the host; entries of ice-free elements are zero). Then
+  the matrix survives all changes of the geometry. Not done here.
+- The solver (SNES, KSP, PCMG) is still re-created every step in this test. PISM keeps
+  it, and with the matrix kept the products for Galerkin coarse operators can then
+  re-use their symbolic parts, too.
+
 - The marine case does not run on one rank on the GPU with this solver setup:
   `PCSetUp_GAMG()` on the coarsest level fails with `cudaErrorIllegalAddress` in
   `MatAXPY_SeqAIJCUSPARSE()`, called from `PCGAMGOptimizeProlongator_AGG()`

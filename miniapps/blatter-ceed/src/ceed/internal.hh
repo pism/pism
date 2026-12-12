@@ -96,10 +96,32 @@ struct CeedData {
   //! number of entries produced by libCEED and the total (includes the diagonal at prescribed nodes)
   PetscCount            coo_ceed_size = 0, coo_size = 0;
   std::vector<PetscInt> coo_i, coo_j;
+  //! identifies the sparsity pattern: a hash of element lists and of the set of
+  //! prescribed nodes (see -keep_matrix)
+  PetscInt64 pattern_signature = 0;
+  //! true if the matrix created by the previous ceed_setup() has the same pattern and
+  //! is used again
+  bool pattern_kept = false;
   //! values; `coo_ones` is zero except for ones on the diagonal at prescribed nodes
   CeedVector coo_values = nullptr, coo_ones = nullptr;
   ///@}
 };
+
+/*! What -keep_matrix keeps from one ceed_setup() to the next: the assembled Jacobian and
+ *  what identifies its sparsity pattern.
+ *
+ * The COO pattern (the list of entries libCEED computes, in the order it computes them)
+ * is determined by the lists of elements and faces in operators and by the set of
+ * prescribed nodes. If these did not change since the previous setup, then
+ * CeedOperatorLinearAssembleSymbolic(), DMCreateMatrix() and MatSetPreallocationCOO() can
+ * be skipped.
+ */
+struct KeptMatrix {
+  Mat        J             = nullptr;
+  PetscInt64 signature     = 0;
+  PetscCount coo_ceed_size = 0, coo_size = 0;
+};
+extern KeptMatrix kept_matrix;
 
 inline CeedMemType ceed_mem_type(PetscMemType mem_type) {
   return PetscMemTypeDevice(mem_type) ? CEED_MEM_DEVICE : CEED_MEM_HOST;
