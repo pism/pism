@@ -31,8 +31,8 @@ MPICH, not GPU-aware; libCEED 1.1.2 built from source; backends `/gpu/cuda/gen` 
 `/gpu/cuda/ref`; PETSc vectors of type `cuda`, matrices of type `aijcusparse`; 1, 2 and
 4 ranks sharing the one GPU):
 
-- the same test suite, configured for the two CUDA backends: 265 tests, all passing.
-  (This was before the marine case was added: its 22 GPU tests have not been run yet.)
+- the same test suite, configured for the two CUDA backends: 287 tests, all passing
+  (including the 22 tests of the marine case, i.e. the 100-point quadrature).
   Operator-level agreement with the native (CPU) code is the same as on CPUs: residuals
   and Jacobians to 1e-14 or better, matrix-free versus assembled to 1e-15;
 - no changes to QFunctions were needed. The driver code needed three workarounds, one
@@ -461,11 +461,108 @@ line search fails.
 - On the GPU the preconditioner setup is now the largest part of a solve with loose
   tolerances. It is repeated for every Jacobian.
 
+### 6.4 What a time step would cost besides the solve
+
+In PISM the geometry changes every time step, so the libCEED objects have to be rebuilt
+(or updated) before every solve. `-time_steps N` (`STEPS=N scripts/solve-bench.sh ...`)
+emulates this: it repeats everything that depends on the geometry (restrictions,
+quadrature data, operators, the load vector, the sparsity pattern, the matrix, the
+solver) and the solve N times, keeping only the grid and the `Ceed` object. The geometry
+does not change and each solve starts from zero velocity, so every step does the same
+work; the first one also pays one-time costs.
+
+On one CPU core (laptop), 100 x 100 x 10 nodes, production solver setup with 4 iterations
+of Chebyshev/Jacobi, second step:
+
+| | ISMIP-HOM C | marine ice sheet |
+|---|---|---|
+| libCEED setup | 0.15 s | 0.10 s |
+| of which: sparsity pattern (`CeedOperatorLinearAssembleSymbolic()` and index mapping) | 0.10 s | 0.07 s |
+| of which: volume operators and quadrature data | 0.05 s | 0.03 s |
+| matrix: `DMCreateMatrix()` + `MatSetPreallocationCOO()` | 1.41 s | 0.91 s |
+| first residual, first Jacobian after the setup | 0.04 s, 0.53 s | 0.03 s, 0.34 s |
+| the solve (from zero velocity) | 10.7 s (10 Newton steps) | 5.0 s (8 Newton steps) |
+
+- Rebuilding libCEED objects is cheap on CPUs: 1 to 2% of a solve, less than one
+  Jacobian assembly.
+- `MatSetPreallocationCOO()` is not: 13 to 18% of a solve started from zero, and more
+  relative to a solve started from the previous velocity, as PISM does. It depends only
+  on the set of icy elements and prescribed nodes, so a port should keep the matrix
+  while that set is unchanged.
+- The first residual and Jacobian evaluations after a setup cost the same as later ones
+  on CPUs.
+
+On the GPU (RTX 3090, `/gpu/cuda/gen`, one rank), ISMIP-HOM C, 200 x 200 x 10 nodes, same
+solver setup; all three steps took the same time (12.9 s) and the same number of
+iterations (SNES 11, KSP 81):
+
+| | time |
+|---|---|
+| libCEED setup | 1.8 s |
+| of which: sparsity pattern | 1.4 s |
+| of which: volume and basal operators, quadrature data | 0.3 s |
+| matrix: `DMCreateMatrix()` + `MatSetPreallocationCOO()` | 6.55 s |
+| first residual, first Jacobian after the setup | 0.04 s, 0.32 s |
+| second residual, second Jacobian | 0.003 s, 0.06 s |
+| the solve (from zero velocity) | 4.2 s |
+
+- **The setup takes twice as long as the solve** (8.4 s versus 4.2 s), and three quarters
+  of it is the creation of the matrix, which runs on the host. Keeping the matrix (and
+  the sparsity pattern libCEED computes) while the set of icy elements is unchanged is
+  the most important optimization of a GPU port, ahead of anything in the solver.
+- New operators cost about 0.04 s (residual) and 0.25 s (Jacobian) at their first use,
+  in every step. The second number includes the copy of the Jacobian to the host (about
+  0.1 s, item 16 of section 5). So libCEED does not spend seconds re-compiling kernels
+  for operators that are re-created with the same QFunctions.
+- This measurement needed a correction of the workaround for item 16: the copy to the
+  host has to follow the assembly that precedes the first `MatPtAP()`. With an earlier
+  assembly copied and a second one (with the same values) not, the first linear solve
+  did not converge. See `ceed_sync_next_assembly()`.
+- The marine case does not run on one rank on the GPU with this solver setup:
+  `PCSetUp_GAMG()` on the coarsest level fails with `cudaErrorIllegalAddress` in
+  `MatAXPY_SeqAIJCUSPARSE()`, called from `PCGAMGOptimizeProlongator_AGG()`
+  (`MatAYPX(tMat, alpha, Prol, SUBSET_NONZERO_PATTERN)`), with and without
+  `-time_steps` and with and without the block size workaround of item 17. It runs
+  (SNES 8, KSP 14, the same as on a CPU) with `-bp_mg_coarse_pc_gamg_agg_nsmooths 0`,
+  with `-bp_mg_coarse_pc_type lu`, and on two ranks (`mpiaijcusparse`).
+  Cause (PETSc; confirmed on the GPU by `upstream/petsc-axpy-compressed-row.c`): the
+  `SUBSET_NONZERO_PATTERN` branch of `MatAXPY_SeqAIJCUSPARSE()` passes the full number of rows to cuSPARSE
+  together with the row offsets of the device matrices, which cover only the non-empty
+  rows if a matrix uses compressed row storage (60% or more of its rows are empty).
+  `-info :mat` on a CPU shows such a matrix in the marine case and none in ISMIP-HOM
+  C: 28492 of 32464 rows are empty in a prolongator of GAMG. These are the rows of
+  ice-free nodes (identity rows of the Jacobian), which GAMG carries to its second
+  level as unknowns that are not coupled to anything.
+
+### 6.5 A GPU-aware MPI and more than one rank on one GPU
+
+conda-forge's Open MPI (5.0) is built with CUDA support, and there is a CUDA build of
+PETSc for it, so a second environment is all it takes (`README.md`). It has to be
+switched on (`export OMPI_MCA_opal_cuda_support=true`); PETSc then runs without
+`-use_gpu_aware_mpi 0`. On one rank the times are the same as with MPICH.
+
+More ranks sharing the one GPU (RTX 3090; no MPS), 200 x 200 x 10 nodes, production solver
+setup with 4 iterations of Chebyshev/Jacobi; `SNESSolve`, with `KSPSolve` and `PCSetUp` in
+parentheses:
+
+| ranks | ISMIP-HOM C | marine (`-bp_mg_coarse_pc_gamg_agg_nsmooths 0`) |
+|---|---|---|
+| 1 | 4.4 s (1.4, 2.0), SNES 11, KSP 81 | 2.5 s (0.4, 1.4), SNES 8, KSP 14 |
+| 2 | 16.2 s (8.0, 6.2), SNES 10, KSP 77 | 11.2 s (6.1, 4.4), SNES 8, KSP 14 |
+| 4 | 23.5 s (16.2, 5.2), SNES 10, KSP 77 | 19.0 s (12.7, 4.3), SNES 8, KSP 14 |
+
+- **More than one rank per GPU makes the solve 4 to 8 times slower**, in the Krylov
+  iterations (processes take turns on the GPU) and in the setup of the preconditioner
+  (products of parallel matrices). Use one rank per GPU; a GPU-aware MPI matters on
+  machines with several GPUs, which we did not have.
+- The whole run on one rank takes 13.2 s (ISMIP-HOM C) and 8.9 s (marine), i.e. 2 and 2.6
+  times the solve: the setup of section 6.4 again.
+
 ## 7. Open questions
 
-- On the GPU: what the per-time-step setup costs; a GPU-aware MPI and more than one
-  rank; whether the solver setup of section 6.3 holds up for real geometries; why
-  libCEED's CPU assembly is slower than PISM's loops at larger sizes.
+- On the GPU: several GPUs (section 6.5 has one GPU shared by several ranks); whether
+  the solver setup of section 6.3 holds up for real geometries; why libCEED's CPU
+  assembly is slower than PISM's loops at larger sizes.
 - Licensing: files lifted from PISM carry its GPL-3 headers. libCEED is BSD-2. Sharing
   this directory with libCEED developers as it is works; contributing parts of it to
   libCEED (e.g. as an example) would need the PISM authors to relicense those files.

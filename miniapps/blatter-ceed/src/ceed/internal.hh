@@ -49,6 +49,13 @@ struct CeedData {
   //! faces that use the 10x10 quadrature (not counted above)
   PetscInt n_basal_margin = 0, n_lateral_margin = 0;
 
+  /*! Wall clock time (seconds) spent in parts of ceed_setup(). On GPUs kernels run
+   *  asynchronously, so a part may include work started by the previous one; the total
+   *  is right.
+   */
+  enum SetupPart { SETUP_BC = 0, SETUP_LISTS, SETUP_GEOMETRY, SETUP_VOLUME, SETUP_BASAL, SETUP_LOADS, SETUP_COO, SETUP_N };
+  double setup_time[SETUP_N] = { 0, 0, 0, 0, 0, 0, 0 };
+
   //! parameters of pointwise physics
   CeedQFunctionContext context = nullptr;
 

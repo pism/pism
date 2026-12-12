@@ -924,6 +924,18 @@ PetscErrorCode setup_coo(BlatterApp *app) {
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+//! the Ceed object kept by ceed_destroy(app, true)
+Ceed saved_ceed = nullptr;
+
+//! time since `*t`; resets `*t`
+double elapsed(PetscLogDouble *t) {
+  PetscLogDouble now;
+  PetscTime(&now);
+  double result = (double)(now - *t);
+  *t            = now;
+  return result;
+}
+
 } // end of the anonymous namespace
 
 /*! Apply a libCEED operator to a PETSc local vector. Vectors can be on a GPU. */
@@ -1005,9 +1017,17 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
   CeedData *d = new CeedData;
   app->ceed   = d;
 
-  PetscCheck(CeedInit(resource, &d->ceed) == CEED_ERROR_SUCCESS, app->comm, PETSC_ERR_LIB,
-             "failed to initialize libCEED with the resource %s", resource);
+  if (saved_ceed != nullptr) {
+    d->ceed    = saved_ceed;
+    saved_ceed = nullptr;
+  } else {
+    PetscCheck(CeedInit(resource, &d->ceed) == CEED_ERROR_SUCCESS, app->comm, PETSC_ERR_LIB,
+               "failed to initialize libCEED with the resource %s", resource);
+  }
   Ceed ceed = d->ceed;
+
+  PetscLogDouble t;
+  PetscCall(PetscTime(&t));
 
   {
     DMDALocalInfo info;
@@ -1028,6 +1048,7 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
   }
 
   PetscCall(setup_boundary_conditions(app));
+  d->setup_time[CeedData::SETUP_BC] = elapsed(&t);
 
   CeedSize size = (CeedSize)2 * d->n_nodes;
   PetscCallCeed(ceed, CeedVectorCreate(ceed, size, &d->x));
@@ -1045,6 +1066,7 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
 
   d->n_basal_margin   = lists.basal_margin.size() / 4;
   d->n_lateral_margin = lists.lateral_margin.size() / 4;
+  d->setup_time[CeedData::SETUP_LISTS] = elapsed(&t);
 
   // face lists and the quadratures used with them
   struct FaceSet {
@@ -1058,6 +1080,7 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
   PetscCall(create_geometry(app, &geometry));
   PetscCallCeed(ceed, CeedVectorCreate(ceed, size, &load));
   PetscCallCeed(ceed, CeedVectorSetValue(load, 0.0));
+  d->setup_time[CeedData::SETUP_GEOMETRY] = elapsed(&t);
 
   if (d->n_elements > 0) {
     const Problem &problem = *app->problem;
@@ -1071,6 +1094,7 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
     PetscCallCeed(ceed, CeedOperatorCompositeAddSub(d->op_jacobian, volume_jacobian));
     PetscCallCeed(ceed, CeedOperatorDestroy(&volume_residual));
     PetscCallCeed(ceed, CeedOperatorDestroy(&volume_jacobian));
+    d->setup_time[CeedData::SETUP_VOLUME] = elapsed(&t);
 
     for (const auto &set : basal) {
       if (problem.sliding and not set.faces->empty()) {
@@ -1084,6 +1108,7 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
     }
 
     PetscCallCeed(ceed, CeedOperatorGetContextFieldLabel(d->op_jacobian, "newton", &d->newton_label));
+    d->setup_time[CeedData::SETUP_BASAL] = elapsed(&t);
 
     // Neumann terms
     if (problem.has_base_load) {
@@ -1124,8 +1149,10 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
 
   PetscCallCeed(ceed, CeedVectorDestroy(&geometry));
   PetscCallCeed(ceed, CeedVectorDestroy(&load));
+  d->setup_time[CeedData::SETUP_LOADS] = elapsed(&t);
 
   PetscCall(setup_coo(app));
+  d->setup_time[CeedData::SETUP_COO] = elapsed(&t);
 
   PetscFunctionReturn(PETSC_SUCCESS);
 }
@@ -1160,7 +1187,23 @@ PetscErrorCode ceed_get_masks(BlatterApp *app, Vec *free, Vec *prescribed) {
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
-PetscErrorCode ceed_destroy(BlatterApp *app) {
+PetscErrorCode ceed_report_setup_times(BlatterApp *app) {
+  PetscFunctionBeginUser;
+  const double *t     = app->ceed->setup_time;
+  double        total = 0.0;
+  for (int k = 0; k < CeedData::SETUP_N; ++k) {
+    total += t[k];
+  }
+  PetscCall(PetscPrintf(app->comm,
+                        "  libCEED setup %8.3f s: boundary conditions %.3f, element lists %.3f, geometry vector %.3f,\n"
+                        "                             volume operators %.3f, basal operators %.3f, loads %.3f, COO pattern %.3f\n",
+                        total, t[CeedData::SETUP_BC], t[CeedData::SETUP_LISTS], t[CeedData::SETUP_GEOMETRY],
+                        t[CeedData::SETUP_VOLUME], t[CeedData::SETUP_BASAL], t[CeedData::SETUP_LOADS],
+                        t[CeedData::SETUP_COO]));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode ceed_destroy(BlatterApp *app, bool keep_ceed) {
   PetscFunctionBeginUser;
   CeedData *d = app->ceed;
 
@@ -1182,7 +1225,11 @@ PetscErrorCode ceed_destroy(BlatterApp *app) {
   CeedOperatorDestroy(&d->op_residual);
   CeedOperatorDestroy(&d->op_jacobian);
   CeedQFunctionContextDestroy(&d->context);
-  CeedDestroy(&d->ceed);
+  if (keep_ceed) {
+    saved_ceed = d->ceed;
+  } else {
+    CeedDestroy(&d->ceed);
+  }
 
   delete d;
   app->ceed = nullptr;

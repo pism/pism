@@ -34,6 +34,8 @@ static const char help[] =
     "  -verify             compare native and libCEED residuals and Jacobians at a random state\n"
     "  -verify_only        stop after -verify (no solve)\n"
     "  -benchmark <N>      time N residual and N Jacobian evaluations instead of solving\n"
+    "  -time_steps <N>     emulate N time steps: repeat the setup (libCEED objects, matrices,\n"
+    "                      solver) and the solve N times and report where the time goes\n"
     "  -fix_level_block_sizes <b>  set block sizes of coarse-level operators of PCMG (default:\n"
     "                      true; works around a PETSc issue with GPU matrices)\n"
     "  -o <file>           save the solution (PETSc binary Vec, natural ordering)\n"
@@ -490,7 +492,7 @@ static PetscErrorCode run(PetscBool *success) {
   PetscBool matrix_free = PETSC_FALSE, picard = PETSC_FALSE, verify = PETSC_FALSE, verify_only = PETSC_FALSE,
             save = PETSC_FALSE;
   PetscReal verify_tolerance = 1e-10;
-  PetscInt  benchmark        = 0;
+  PetscInt  benchmark        = 0, time_steps = 1;
 
   PetscCall(config_from_options(app.config));
   PetscCall(PetscOptionsGetString(NULL, NULL, "-problem", problem_name, sizeof(problem_name), NULL));
@@ -503,6 +505,7 @@ static PetscErrorCode run(PetscBool *success) {
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-verify_only", &verify_only, NULL));
   PetscCall(PetscOptionsGetReal(NULL, NULL, "-verify_tolerance", &verify_tolerance, NULL));
   PetscCall(PetscOptionsGetInt(NULL, NULL, "-benchmark", &benchmark, NULL));
+  PetscCall(PetscOptionsGetInt(NULL, NULL, "-time_steps", &time_steps, NULL));
 
   if (verify_only) {
     verify = PETSC_TRUE;
@@ -526,19 +529,38 @@ static PetscErrorCode run(PetscBool *success) {
   PetscCall(blatter_init_parameters(&app));
   PetscCall(blatter_init_hardness(&app));
 
+  // shows up in the output of -log_view: this is what PISM would do every time step
+  PetscLogEvent setup_event;
+  PetscCall(PetscLogEventRegister("BlatterCeedSetup", DM_CLASSID, &setup_event));
+
+  *success = PETSC_TRUE;
+
+  // With -time_steps N everything a port inside PISM would have to redo when the geometry
+  // changes is done N times: libCEED restrictions, quadrature data, operators and the
+  // load vector, the sparsity pattern, the matrix, the solver. The geometry does not
+  // change and each solve starts from zero velocity, so all the steps do the same work;
+  // the first one also pays one-time costs (initialization of a GPU, compilation of
+  // kernels if the backend caches them).
+  for (PetscInt step = 0; step < time_steps; ++step) {
+  // wall clock time: start, after the libCEED setup, after creating matrices and the
+  // solver, after the first residual, after the first Jacobian, after the solve;
+  // `t_matrix`: creating the matrix, including MatSetPreallocationCOO()
+  PetscLogDouble t[6] = { 0, 0, 0, 0, 0, 0 }, t_matrix = 0, t_again[2] = { 0, 0 }, t_solve = 0;
+  PetscCall(PetscTime(&t[0]));
+
   if (use_ceed or verify) {
-    // shows up in the output of -log_view: this is what PISM would do every time step
-    PetscLogEvent setup_event;
-    PetscCall(PetscLogEventRegister("BlatterCeedSetup", DM_CLASSID, &setup_event));
     PetscCall(PetscLogEventBegin(setup_event, 0, 0, 0, 0));
     PetscCall(ceed_setup(&app, resource));
     PetscCall(PetscLogEventEnd(setup_event, 0, 0, 0, 0));
-    PetscCall(ceed_report(&app));
+    if (step == 0) {
+      PetscCall(ceed_report(&app));
+    }
   }
+  PetscCall(PetscTime(&t[1]));
 
-  *success = PETSC_TRUE;
-  if (verify) {
+  if (verify and step == 0) {
     PetscCall(verify_operators(&app, verify_tolerance, success));
+    PetscCall(PetscTime(&t[1]));
   }
 
   if (not verify_only) {
@@ -554,7 +576,11 @@ static PetscErrorCode run(PetscBool *success) {
     PetscCall(SNESSetDM(snes, app.da));
 
     if (use_ceed) {
+      PetscLogDouble t0, t1;
+      PetscCall(PetscTime(&t0));
       PetscCall(ceed_create_matrices(&app, matrix_free, &A, &J));
+      PetscCall(PetscTime(&t1));
+      t_matrix = t1 - t0;
       PetscCall(SNESSetFunction(snes, NULL, ceed_function, &app));
       PetscCall(SNESSetJacobian(snes, A, J, ceed_jacobian, &app));
 
@@ -579,9 +605,60 @@ static PetscErrorCode run(PetscBool *success) {
       PetscCall(KSPSetPreSolve(ksp, fix_level_block_sizes, NULL));
     }
 
+    PetscCall(PetscTime(&t[2]));
+    t[3] = t[2];
+    t[4] = t[2];
+
     if (benchmark > 0) {
       PetscCall(benchmark_operators(&app, snes, benchmark));
     } else {
+      if (time_steps > 1) {
+        // The first evaluations of the residual and of the Jacobian after a setup, timed
+        // separately: this is where a backend compiles kernels of new operators. Each
+        // timed section ends with an operation that needs its results on the host.
+        Vec       F;
+        Mat       A_snes, J_snes;
+        PetscReal norm;
+        PetscCall(VecDuplicate(X, &F));
+        PetscCall(SNESSetUp(snes));
+        PetscCall(SNESGetJacobian(snes, &A_snes, &J_snes, NULL, NULL));
+        PetscCall(PetscTime(&t[2]));
+
+        PetscCall(SNESComputeFunction(snes, X, F));
+        PetscCall(VecNorm(F, NORM_2, &norm));
+        PetscCall(PetscTime(&t[3]));
+
+        PetscCall(SNESComputeJacobian(snes, X, A_snes, J_snes));
+        PetscCall(MatMult(J_snes, F, X));
+        PetscCall(VecNorm(X, NORM_2, &norm));
+        PetscCall(VecSet(X, 0.0));
+        PetscCall(PetscTime(&t[4]));
+
+        // the same again, to compare: a time step does not need this
+        {
+          PetscLogDouble t1;
+          PetscCall(SNESComputeFunction(snes, X, F));
+          PetscCall(VecNorm(F, NORM_2, &norm));
+          PetscCall(PetscTime(&t1));
+          t_again[0] = t1 - t[4];
+
+          PetscCall(SNESComputeJacobian(snes, X, A_snes, J_snes));
+          PetscCall(MatMult(J_snes, F, X));
+          PetscCall(VecNorm(X, NORM_2, &norm));
+          PetscCall(VecSet(X, 0.0));
+          PetscCall(PetscTime(&t_solve));
+          t_again[1] = t_solve - t1;
+        }
+        PetscCall(VecDestroy(&F));
+
+        // The matrix was assembled already, but the solver has not used it yet: see
+        // ceed_jacobian().
+        if (use_ceed) {
+          PetscCall(ceed_sync_next_assembly(&app));
+        }
+      }
+      PetscCall(PetscTime(&t_solve));
+
       PetscCall(SNESSolve(snes, NULL, X));
 
       SNESConvergedReason reason;
@@ -598,9 +675,28 @@ static PetscErrorCode run(PetscBool *success) {
 
       PetscCall(report_solution(&app, X));
 
-      if (save) {
+      if (save and step + 1 == time_steps) {
         PetscCall(save_solution(&app, X, output));
       }
+    }
+    PetscCall(PetscTime(&t[5]));
+
+    if (time_steps > 1 and benchmark == 0) {
+      PetscCall(PetscPrintf(app.comm, "time step %d of %d: %.3f s\n", (int)(step + 1), (int)time_steps,
+                            (double)(t[5] - t[0])));
+      if (use_ceed) {
+        PetscCall(ceed_report_setup_times(&app));
+      }
+      PetscCall(PetscPrintf(app.comm,
+                            "  matrix (COO)   %8.3f s\n"
+                            "  solver objects %8.3f s\n"
+                            "  first residual %8.3f s\n"
+                            "  first Jacobian %8.3f s\n"
+                            "  (again: residual %.3f s, Jacobian %.3f s)\n"
+                            "  solve          %8.3f s\n",
+                            (double)t_matrix, (double)(t[2] - t[1] - t_matrix), (double)(t[3] - t[2]),
+                            (double)(t[4] - t[3]), (double)t_again[0], (double)t_again[1],
+                            (double)(t[5] - t_solve)));
     }
 
     PetscCall(SNESDestroy(&snes));
@@ -610,8 +706,9 @@ static PetscErrorCode run(PetscBool *success) {
   }
 
   if (app.ceed != nullptr) {
-    PetscCall(ceed_destroy(&app));
+    PetscCall(ceed_destroy(&app, step + 1 < time_steps));
   }
+  } // end of the loop over time steps
   PetscCall(blatter_destroy_grid(&app));
   PetscFunctionReturn(PETSC_SUCCESS);
 }

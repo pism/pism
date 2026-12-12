@@ -107,6 +107,14 @@ PetscErrorCode ceed_create_matrices(BlatterApp *app, PetscBool matrix_free, Mat 
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+PetscErrorCode ceed_sync_next_assembly(BlatterApp *app) {
+  PetscFunctionBeginUser;
+  if (app->ceed != nullptr) {
+    app->ceed->synced_matrix = 0;
+  }
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 /*!
  * Linearize the residual at `X`: updates the state used by the matrix-free operator and
  * assembles `J`.
@@ -185,6 +193,9 @@ PetscErrorCode ceed_jacobian(SNES snes, Vec X, Mat A, Mat J, void *ctx) {
   // are right. So values are copied after the first assembly of a matrix only (the host
   // copy is out of date after that, which is the normal state of a GPU matrix), unless
   // -coo_sync_host_once is set to false.
+  //
+  // This relies on the first product following the first assembly. Code that assembles a
+  // matrix before the solver uses it has to call ceed_sync_next_assembly().
   {
     PetscBool seq = PETSC_FALSE, mpi = PETSC_FALSE;
     PetscCall(PetscObjectBaseTypeCompare((PetscObject)J, MATSEQAIJ, &seq));

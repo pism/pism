@@ -264,7 +264,12 @@ PetscErrorCode native_jacobian(DMDALocalInfo *info, const Vector2d ***x, Mat A, 
 
 /* ceed/setup.cc, ceed/mat.cc: the libCEED port */
 PetscErrorCode ceed_setup(BlatterApp *app, const char *resource);
-PetscErrorCode ceed_destroy(BlatterApp *app);
+//! `keep_ceed`: keep the Ceed object (the connection to a backend) for the next ceed_setup()
+PetscErrorCode ceed_destroy(BlatterApp *app, bool keep_ceed = false);
+//! print times spent in parts of ceed_setup()
+PetscErrorCode ceed_report_setup_times(BlatterApp *app);
+/*! Copy values of the Jacobian to the host after its next assembly (see ceed_jacobian()). */
+PetscErrorCode ceed_sync_next_assembly(BlatterApp *app);
 PetscErrorCode ceed_function(SNES snes, Vec X, Vec F, void *ctx);
 PetscErrorCode ceed_jacobian(SNES snes, Vec X, Mat A, Mat J, void *ctx);
 PetscErrorCode ceed_create_matrices(BlatterApp *app, PetscBool matrix_free, Mat *A, Mat *J);

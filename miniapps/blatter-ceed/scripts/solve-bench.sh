@@ -22,6 +22,9 @@
 #   TARGET   "cpu" or "gpu" (default: gpu if nvidia-smi is found). "gpu" selects libCEED's
 #            /gpu/cuda/gen and PETSc's cuda vectors and aijcusparse matrices.
 #   NP       number of MPI ranks (default: 1)
+#   STEPS    emulate this many time steps (-time_steps): the setup (libCEED objects,
+#            matrix, solver) and the solve are repeated, and the time spent in each part
+#            is reported for each step. The first step includes one-time costs.
 #   EXTRA    additional options
 #   ASSEMBLY "ceed" (default) or "native" (CPU only; uses re-discretized coarse operators
 #            unless EXTRA contains "-bp_pc_mg_galerkin both")
@@ -66,6 +69,7 @@ NP=${NP:-1}
 CASE=${CASE:-ismip-hom-c-010}
 CONFIGS=${CONFIGS:-"sor cheb2 cheb4"}
 EXTRA=${EXTRA:-}
+STEPS=${STEPS:-1}
 ASSEMBLY=${ASSEMBLY:-ceed}
 
 if [ -z "${TARGET:-}" ]; then
@@ -130,12 +134,12 @@ for c in $CONFIGS; do
   log=$logdir/$CASE-$SETUP-$c-$TARGET.log
   # shellcheck disable=SC2046,SC2086
   mpiexec -n "$NP" "$exe" -options_file "$opts" -Mx "$M" -My "$M" -dx "$dx" -dy "$dx" -Mz "$Mz" \
-    -assembly "$ASSEMBLY" $target $(config "$c") $EXTRA -log_view > "$log" 2>&1 || true
+    -assembly "$ASSEMBLY" $target $(config "$c") -time_steps "$STEPS" $EXTRA -log_view > "$log" 2>&1 || true
 
   echo
   echo "== $c"
   if grep -q "^Blatter solver" "$log"; then
-    grep -E "^Blatter solver|^Time \(sec\):|^Option left" "$log"
+    grep -E "^Blatter solver|^Time \(sec\):|^Option left|^time step|^  (libCEED setup|matrix \(COO\)|solver objects|first residual|first Jacobian|\(again:|solve) |^ +volume operators" "$log"
     # event name, count, time and (on GPUs) the last 7 columns: GPU Mflop/s,
     # CpuToGpu count and size (MB), GpuToCpu count and size (MB), GPU %F
     grep -E "^($events) " "$log" | awk -v gpu="$TARGET" '{
@@ -145,7 +149,10 @@ for c in $CONFIGS; do
       }
       print line }'
   else
+    # the first error and what follows it, then the end of the output
     echo "failed:"
-    grep -v "Configure options" "$log" | tail -15
+    grep -v "Configure options" "$log" | awk 'tolower($0) ~ /error|abort|signal/ { found = 1 } found && n < 40 { print; n++ }'
+    echo "..."
+    grep -v "Configure options" "$log" | tail -5
   fi
 done

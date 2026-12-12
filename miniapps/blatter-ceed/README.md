@@ -48,14 +48,13 @@ cmake -S . -B build && cmake --build build -j
 
 ### On a machine with an NVIDIA GPU
 
-Tested setup (with `/gpu/cuda/gen` and `/gpu/cuda/ref`; 265 tests passed before the
-marine case and its 22 tests were added):
+Tested setup (all 287 tests pass, with `/gpu/cuda/gen` and `/gpu/cuda/ref`):
 
 | | |
 |---|---|
 | GPU, driver | RTX 3090 (compute capability 8.6), driver 580.196, which supports CUDA 13.0 |
 | PETSc | 3.26.2 from conda-forge, a `cuda13_real` build, with `cuda-version` pinned to 13.0 |
-| MPI | MPICH from conda-forge (not GPU-aware) |
+| MPI | MPICH from conda-forge (not GPU-aware). Open MPI from conda-forge is GPU-aware and works, too: see below. |
 | libCEED | 1.1.2 built from source with `CUDA_TARGETS=sm_86` |
 
 What it took, step by step. Sections 4.1 and 6 of `PORTING_NOTES.md` have the details
@@ -113,7 +112,7 @@ cmake -S . -B build-gpu \
   -DBLATTER_CEED_BACKENDS="/gpu/cuda/gen;/gpu/cuda/ref" \
   -DBLATTER_TEST_OPTIONS="-bp_dm_vec_type;cuda;-bp_dm_mat_type;aijcusparse;-use_gpu_aware_mpi;0"
 cmake --build build-gpu -j 8
-ctest --test-dir build-gpu -j 4          # 287 tests, about 9 minutes
+ctest --test-dir build-gpu -j 4          # 287 tests
 ```
 
 `scripts/gpu-build.sh` does steps 3 and 4 (run it in the environment created in step 2):
@@ -121,6 +120,21 @@ ctest --test-dir build-gpu -j 4          # 287 tests, about 9 minutes
 ```bash
 CUDA_DIR=/usr/local/cuda PREFIX=$HOME/local/blatter-gpu scripts/gpu-build.sh
 ```
+
+**A GPU-aware MPI (optional).** Not needed with one rank per GPU, and more than one rank
+on one GPU is much slower (`PORTING_NOTES.md`, section 6.5). conda-forge's Open MPI is
+built with CUDA support, switched off by default:
+
+```bash
+mamba create -n blatter-gpu-ompi -c conda-forge "petsc=3.26.2=cuda13_real*" "openmpi=5.*" \
+    "cuda-version=13.0" c-compiler cxx-compiler cmake make pkg-config python numpy
+mamba activate blatter-gpu-ompi
+export OMPI_MCA_opal_cuda_support=true                       # in every new shell
+ompi_info --parsable --all | grep mpi_built_with_cuda_support:value
+```
+
+Then build the mini-app as in step 4 in a different build directory (libCEED does not
+use MPI and can be reused) and leave out `-use_gpu_aware_mpi 0`.
 
 **5. Run on the GPU.** Three groups of options:
 
@@ -218,6 +232,7 @@ Options (see also `./build/blatter -help`):
 | `-fix_level_block_sizes` | set block sizes of coarse-level operators of the multigrid preconditioner; default: on (works around a PETSc issue with GPU matrices, see `PORTING_NOTES.md`) |
 | `-jacobian_mf` | libCEED: apply the Jacobian matrix-free (the assembled matrix is used to build the preconditioner) |
 | `-picard` | Picard linearization instead of Newton's method |
+| `-time_steps N` | emulate N time steps: repeat the setup (libCEED objects, matrix, solver) and the solve, and report the time spent in each part (see `STEPS` in `scripts/solve-bench.sh`) |
 | `-verify`, `-verify_only` | compare operators of the two paths at a random state |
 | `-o file` | save the solution (PETSc binary, natural ordering, shape `(My, Mx, Mz, 2)`) |
 | `-bp_...` | solver options with the same prefix as in PISM, e.g. `-bp_pc_type mg -bp_pc_mg_levels 2` |
