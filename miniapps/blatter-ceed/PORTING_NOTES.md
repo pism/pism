@@ -709,6 +709,25 @@ Times of a step are the ones of the third step; the first one includes one-time 
 - So the table above is about solves from a zero initial guess with the tolerances PISM
   uses in later time steps. Neither that nor PISM's first solve is a time step of a
   run, which starts from the previous velocity.
+
+The same comparison with the tolerances of PISM's first solve
+(`TOL="-bp_snes_rtol 1e-3 -bp_ksp_rtol 1e-5"`, no Eisenstat-Walker):
+
+| | SNES / KSP | first step | a step | of which solve | speed-up |
+|---|---|---|---|---|---|
+| PISM's assembly, 8 cores, SOR, re-discretized coarse operators (PISM's defaults) | 9 / 230 | 53.9 s | 53.5 s | 52.8 s | 1 |
+| PISM's assembly, 8 cores, SOR, Galerkin coarse operators | 9 / 189 | 43.4 s | 42.9 s | 42.1 s | 1.2 |
+| libCEED, 8 cores, SOR | 9 / 189 | 49.9 s | 48.1 s | 46.3 s | 1.1 |
+| libCEED, GPU, Chebyshev/Jacobi, 4 iterations | 9 / 240 | 16.6 s | 7.0 s | 6.3 s | 7.7 |
+| libCEED, GPU, Chebyshev/Jacobi, 2 iterations, one V-cycle of GAMG on the coarsest level | 9 / 386 | 15.3 s | 5.7 s | 5.0 s | 9.4 |
+
+- The second row is PISM's own first solve: 43.4 s here, 42.5 s and 43.8 s measured with
+  PISM.
+- Tighter linear solves favor the GPU: more of the time is spent in linear iterations,
+  which are the part that is fastest there. A step is 7.7 to 9.4 times cheaper than
+  with PISM's defaults on 8 cores, 6.1 to 7.5 times cheaper than with Galerkin coarse
+  operators. Including one-time costs, the first step is 2.6 to 2.8 times cheaper than
+  PISM's first solve.
 - Caveats: "PISM's assembly" is the native path of this mini-app, not PISM; ISMIP-HOM C
   has no margins, no grounding line and no ice-free areas; one GPU is compared to 8
   cores of the same workstation, not to a node of a cluster.
