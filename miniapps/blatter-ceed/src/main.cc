@@ -32,6 +32,7 @@ static const char help[] =
     "  -picard             use the Picard linearization instead of Newton's method\n"
     "  -verify             compare native and libCEED residuals and Jacobians at a random state\n"
     "  -verify_only        stop after -verify (no solve)\n"
+    "  -benchmark <N>      time N residual and N Jacobian evaluations instead of solving\n"
     "  -o <file>           save the solution (PETSc binary Vec, natural ordering)\n"
     "  -bp_...             solver options (the same prefix as in PISM)\n"
     "See config_from_options() in grid.cc for grid and physical parameters.\n\n";
@@ -125,6 +126,71 @@ static PetscErrorCode vector_difference(Vec a, Vec b, Vec rows, Vec work, PetscR
  * Compare the libCEED port to the native code at the operator level: residuals and
  * Jacobians (Newton and Picard; assembled and matrix-free) evaluated at the same state.
  */
+/*!
+ * Time `N` evaluations of the residual and of the Jacobian (the path selected by
+ * -assembly) at a random perturbation of a uniform flow.
+ *
+ * The first evaluation of each is timed separately: on GPUs it includes just-in-time
+ * compilation of QFunctions. GPU kernels run asynchronously, so each timed section ends
+ * with an operation that needs its results on the host (a norm).
+ */
+static PetscErrorCode benchmark_operators(BlatterApp *app, SNES snes, PetscInt N) {
+  PetscFunctionBeginUser;
+
+  Mat A, J;
+  PetscCall(SNESSetUp(snes));
+  PetscCall(SNESGetJacobian(snes, &A, &J, NULL, NULL));
+
+  Vec X, F;
+  PetscCall(DMCreateGlobalVector(app->da, &X));
+  PetscCall(VecDuplicate(X, &F));
+  {
+    PetscRandom random;
+    PetscCall(PetscRandomCreate(app->comm, &random));
+    PetscCall(PetscRandomSetInterval(random, -1.0, 1.0));
+    PetscCall(PetscRandomSetSeed(random, 2026));
+    PetscCall(PetscRandomSeed(random));
+    PetscCall(VecSetRandom(X, random));
+    PetscCall(VecShift(X, 1.5));
+    PetscCall(VecScale(X, 100.0 / seconds_per_year));
+    PetscCall(PetscRandomDestroy(&random));
+  }
+
+  PetscReal      norm;
+  PetscLogDouble t[5];
+
+  PetscCall(PetscTime(&t[0]));
+  PetscCall(SNESComputeFunction(snes, X, F));
+  PetscCall(VecNorm(F, NORM_2, &norm));
+  PetscCall(PetscTime(&t[1]));
+  PetscCall(SNESComputeJacobian(snes, X, A, J));
+  PetscCall(MatMult(J, X, F));
+  PetscCall(VecNorm(F, NORM_2, &norm));
+  PetscCall(PetscTime(&t[2]));
+
+  for (PetscInt k = 0; k < N; ++k) {
+    PetscCall(SNESComputeFunction(snes, X, F));
+  }
+  PetscCall(VecNorm(F, NORM_2, &norm));
+  PetscCall(PetscTime(&t[3]));
+
+  for (PetscInt k = 0; k < N; ++k) {
+    PetscCall(SNESComputeJacobian(snes, X, A, J));
+  }
+  PetscCall(MatMult(J, X, F));
+  PetscCall(VecNorm(F, NORM_2, &norm));
+  PetscCall(PetscTime(&t[4]));
+
+  PetscCall(PetscPrintf(app->comm, "benchmark: residual: first call %8.3f s, then %10.3f ms per call (%d calls)\n",
+                        (double)(t[1] - t[0]), (double)(1e3 * (t[3] - t[2]) / N), (int)N));
+  PetscCall(PetscPrintf(app->comm, "benchmark: Jacobian: first call %8.3f s, then %10.3f ms per call (%d calls)\n",
+                        (double)(t[2] - t[1]), (double)(1e3 * (t[4] - t[3]) / N), (int)N));
+
+  PetscCall(VecDestroy(&X));
+  PetscCall(VecDestroy(&F));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 static PetscErrorCode verify_operators(BlatterApp *app, PetscReal tolerance, PetscBool *success) {
   PetscFunctionBeginUser;
 
@@ -336,6 +402,7 @@ static PetscErrorCode run(PetscBool *success) {
   PetscBool matrix_free = PETSC_FALSE, picard = PETSC_FALSE, verify = PETSC_FALSE, verify_only = PETSC_FALSE,
             save = PETSC_FALSE;
   PetscReal verify_tolerance = 1e-10;
+  PetscInt  benchmark        = 0;
 
   PetscCall(config_from_options(app.config));
   PetscCall(PetscOptionsGetString(NULL, NULL, "-problem", problem_name, sizeof(problem_name), NULL));
@@ -347,6 +414,7 @@ static PetscErrorCode run(PetscBool *success) {
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-verify", &verify, NULL));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-verify_only", &verify_only, NULL));
   PetscCall(PetscOptionsGetReal(NULL, NULL, "-verify_tolerance", &verify_tolerance, NULL));
+  PetscCall(PetscOptionsGetInt(NULL, NULL, "-benchmark", &benchmark, NULL));
 
   if (verify_only) {
     verify = PETSC_TRUE;
@@ -418,24 +486,28 @@ static PetscErrorCode run(PetscBool *success) {
 
     PetscCall(SNESSetFromOptions(snes));
 
-    PetscCall(SNESSolve(snes, NULL, X));
+    if (benchmark > 0) {
+      PetscCall(benchmark_operators(&app, snes, benchmark));
+    } else {
+      PetscCall(SNESSolve(snes, NULL, X));
 
-    SNESConvergedReason reason;
-    PetscInt            snes_it, ksp_it;
-    PetscCall(SNESGetConvergedReason(snes, &reason));
-    PetscCall(SNESGetIterationNumber(snes, &snes_it));
-    PetscCall(SNESGetLinearSolveIterations(snes, &ksp_it));
+      SNESConvergedReason reason;
+      PetscInt            snes_it, ksp_it;
+      PetscCall(SNESGetConvergedReason(snes, &reason));
+      PetscCall(SNESGetIterationNumber(snes, &snes_it));
+      PetscCall(SNESGetLinearSolveIterations(snes, &ksp_it));
 
-    PetscCall(PetscPrintf(app.comm, "Blatter solver: %s. SNES: %d, KSP: %d\n", SNESConvergedReasons[reason],
-                          (int)snes_it, (int)ksp_it));
-    if (reason <= 0) {
-      *success = PETSC_FALSE;
-    }
+      PetscCall(PetscPrintf(app.comm, "Blatter solver: %s. SNES: %d, KSP: %d\n", SNESConvergedReasons[reason],
+                            (int)snes_it, (int)ksp_it));
+      if (reason <= 0) {
+        *success = PETSC_FALSE;
+      }
 
-    PetscCall(report_solution(&app, X));
+      PetscCall(report_solution(&app, X));
 
-    if (save) {
-      PetscCall(save_solution(&app, X, output));
+      if (save) {
+        PetscCall(save_solution(&app, X, output));
+      }
     }
 
     PetscCall(SNESDestroy(&snes));

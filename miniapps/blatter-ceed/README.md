@@ -87,6 +87,7 @@ Options (see also `./build/blatter -help`):
 | `-Mx`, `-My`, `-Mz`, `-dx`, `-dy`, `-x_min`, `-y_min` | the grid (node counts, spacing in meters) |
 | `-L` | ISMIP-HOM: domain size in meters |
 | `-assembly` | `native` (default) or `ceed` |
+| `-benchmark N` | time N residual and N Jacobian evaluations instead of solving (see `scripts/bench.sh`) |
 | `-ceed` | libCEED resource, e.g. `/cpu/self/opt/blocked`, `/gpu/cuda/gen` |
 | `-coo_sync_host` | (ceed) copy Jacobian values from the GPU to the host after each assembly; default: on for sequential GPU matrices (works around a PETSc issue, see `PORTING_NOTES.md`) |
 | `-jacobian_mf` | libCEED: apply the Jacobian matrix-free (the assembled matrix is used to build the preconditioner) |
@@ -122,6 +123,7 @@ scripts/
   make_reference.py         runs PISM (Python bindings) to create tests/reference/*
   compare.py                compares a saved solution to a reference
   gpu-build.sh              PETSc + libCEED + mini-app on a CUDA machine
+  bench.sh                  time residual and Jacobian evaluations (native, libCEED on CPU and GPU)
 tests/
   CMakeLists.txt            the test matrix
   run_test.py               test driver

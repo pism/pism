@@ -120,11 +120,7 @@ ctest --test-dir "$BUILD/blatter" -j 4 --output-on-failure
 
 cat <<EOF
 
-To see what runs on the GPU and how long assembly takes:
+To time residual and Jacobian evaluations on the CPU and the GPU:
 
-  $BUILD/blatter/blatter -options_file $miniapp/tests/reference/ismip-hom-c-010.opts \\
-    -Mx 200 -My 200 -dx 50 -dy 50 -Mz 17 -coarsening_factor 2 \\
-    -assembly ceed -ceed /gpu/cuda/gen -bp_dm_vec_type cuda -bp_dm_mat_type aijcusparse -use_gpu_aware_mpi 0 \\
-    -bp_pc_type mg -bp_pc_mg_levels 3 -bp_mg_levels_ksp_type chebyshev -bp_mg_levels_pc_type jacobi \\
-    -log_view -log_view_gpu_time
+  $miniapp/scripts/bench.sh $BUILD/blatter/blatter
 EOF
