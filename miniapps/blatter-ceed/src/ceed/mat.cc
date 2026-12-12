@@ -180,13 +180,28 @@ PetscErrorCode ceed_jacobian(SNES snes, Vec X, Mat A, Mat J, void *ctx) {
   // host arrays copies values back, so that the host and device copies agree.
   //
   // This is the default for sequential GPU matrices; -coo_sync_host overrides it.
+  //
+  // Only the first product (MAT_INITIAL_MATRIX) is wrong; later ones (MAT_REUSE_MATRIX)
+  // are right. So values are copied after the first assembly of a matrix only (the host
+  // copy is out of date after that, which is the normal state of a GPU matrix), unless
+  // -coo_sync_host_once is set to false.
   {
     PetscBool seq = PETSC_FALSE, mpi = PETSC_FALSE;
     PetscCall(PetscObjectBaseTypeCompare((PetscObject)J, MATSEQAIJ, &seq));
     PetscCall(PetscObjectBaseTypeCompare((PetscObject)J, MATMPIAIJ, &mpi));
 
     PetscBool sync = (mem_type == CEED_MEM_DEVICE and seq) ? PETSC_TRUE : PETSC_FALSE;
+    PetscBool once = PETSC_TRUE;
     PetscCall(PetscOptionsGetBool(NULL, NULL, "-coo_sync_host", &sync, NULL));
+    PetscCall(PetscOptionsGetBool(NULL, NULL, "-coo_sync_host_once", &once, NULL));
+    if (sync and once) {
+      PetscObjectId id = 0;
+      PetscCall(PetscObjectGetId((PetscObject)J, &id));
+      if (id == d->synced_matrix) {
+        sync = PETSC_FALSE;
+      }
+      d->synced_matrix = id;
+    }
     if (sync) {
       Mat blocks[2] = {J, NULL};
       if (mpi) {

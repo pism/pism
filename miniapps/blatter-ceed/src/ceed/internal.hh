@@ -58,6 +58,8 @@ struct CeedData {
   CeedContextFieldLabel newton_label = nullptr;
   //! true if `op_jacobian` was applied since it was last assembled (see ceed_jacobian())
   bool jacobian_applied = false;
+  // id of the last matrix whose host copy was updated (see -coo_sync_host_once)
+  PetscObjectId synced_matrix = 0;
 
   //! wrappers of PETSc local vectors (input and output of an operator)
   CeedVector x = nullptr, y = nullptr;

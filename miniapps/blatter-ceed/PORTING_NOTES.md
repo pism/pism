@@ -231,9 +231,10 @@ the innermost loop of the corresponding PISM method. What changed relative to PI
     solve took many more iterations (119 instead of 20 KSP iterations in one test) or
     did not converge, with SOR and with Chebyshev/Jacobi smoothing. Matrices filled by
     `MatSetValues()` (the native path) and `mpiaijcusparse` matrices were not affected.
-    Workaround in `ceed_jacobian()`: request read access to host arrays after
+    Workaround in `ceed_jacobian()`: request read access to host arrays after the first
     `MatSetValuesCOO()`, which copies values from the GPU (default for sequential GPU
-    matrices; `-coo_sync_host`). A standalone reproducer is in `upstream/`. (An earlier
+    matrices; `-coo_sync_host`, `-coo_sync_host_once`). A standalone reproducer is in
+    `upstream/`. (An earlier
     version of these notes blamed the diagonal used by Jacobi and SOR. That was a guess
     and it was wrong.)
 17. **PETSc 3.26.2, `seqaijcusparse`: the interpolation matrix of a DMDA with more than
@@ -383,6 +384,12 @@ CPU) or Chebyshev/Jacobi (runs on the GPU).
   host (the workaround of item 16) and 2.2 GB during preconditioner setup. Without the
   copy (`-coo_sync_host 0`) the first linear solve does not converge in 10000
   iterations.
+- These numbers were measured with a copy after each of the 11 assemblies. Copying
+  after the first one only is enough (now the default; `-coo_sync_host_once`): same
+  iteration counts (11 / 81), 0.3 GB instead of 3.6 GB, and in a pair of runs done one
+  after the other 11 Jacobian assemblies took 0.9 s instead of 1.9 s and `SNESSolve`
+  4.4 s instead of 5.6 s (0.2 s of that difference is in residual evaluations and has
+  nothing to do with the copy).
 - The remaining 9 s of the run are one-time costs: initialization of CUDA, setup of
   libCEED operators, just-in-time compilation, `MatSetPreallocationCOO()`.
 - SOR with matrices on the GPU makes no sense: 20 of 24 s are spent in `MatSOR` on one

@@ -209,7 +209,8 @@ Options (see also `./build/blatter -help`):
 | `-assembly` | `native` (default) or `ceed` |
 | `-benchmark N` | time N residual and N Jacobian evaluations instead of solving (see `scripts/bench.sh`) |
 | `-ceed` | libCEED resource, e.g. `/cpu/self/opt/blocked`, `/gpu/cuda/gen` |
-| `-coo_sync_host` | (ceed) copy Jacobian values from the GPU to the host after each assembly; default: on for sequential GPU matrices (works around a PETSc issue, see `PORTING_NOTES.md`) |
+| `-coo_sync_host` | (ceed) copy Jacobian values from the GPU to the host after assembly; default: on for sequential GPU matrices (works around a PETSc issue, see `PORTING_NOTES.md`) |
+| `-coo_sync_host_once` | (ceed) do that after the first assembly only (enough for the workaround); default: on |
 | `-fix_level_block_sizes` | set block sizes of coarse-level operators of the multigrid preconditioner; default: on (works around a PETSc issue with GPU matrices, see `PORTING_NOTES.md`) |
 | `-jacobian_mf` | libCEED: apply the Jacobian matrix-free (the assembled matrix is used to build the preconditioner) |
 | `-picard` | Picard linearization instead of Newton's method |
