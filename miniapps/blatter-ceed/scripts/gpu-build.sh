@@ -123,4 +123,10 @@ cat <<EOF
 To time residual and Jacobian evaluations on the CPU and the GPU:
 
   $miniapp/scripts/bench.sh $BUILD/blatter/blatter
+
+To time complete solves with solver setups that run on the GPU:
+
+  $miniapp/scripts/solve-bench.sh $BUILD/blatter/blatter 200
+
+See "On a machine with an NVIDIA GPU" in $miniapp/README.md.
 EOF

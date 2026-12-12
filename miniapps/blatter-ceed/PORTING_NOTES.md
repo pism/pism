@@ -21,7 +21,7 @@ Done and tested on CPUs (macOS/arm64, PETSc 3.26.2, MPICH, libCEED 1.1.2; backen
 | libCEED versus native: solutions, same solver options | 1e-9 or better; the same number of SNES iterations |
 | libCEED solutions versus PISM | same as the native path |
 
-All of this is in `ctest`: 321 tests, all passing. (On a heavily loaded machine a few
+All of this is in `ctest`: 325 tests, all passing. (On a heavily loaded machine a few
 parallel tests timed out or ended with an MPICH error in `MPI_Finalize` after printing
 correct results; they pass when rerun.)
 
@@ -31,15 +31,16 @@ MPICH, not GPU-aware; libCEED 1.1.2 built from source; backends `/gpu/cuda/gen` 
 `/gpu/cuda/ref`; PETSc vectors of type `cuda`, matrices of type `aijcusparse`; 1, 2 and
 4 ranks sharing the one GPU):
 
-- the same test suite, configured for the two CUDA backends: 261 tests, all passing.
+- the same test suite, configured for the two CUDA backends: 265 tests, all passing.
   Operator-level agreement with the native (CPU) code is the same as on CPUs: residuals
   and Jacobians to 1e-14 or better, matrix-free versus assembled to 1e-15;
-- no changes to QFunctions were needed. The driver code needed two workarounds, one for
-  libCEED and one for PETSc (section 4.1).
+- no changes to QFunctions were needed. The driver code needed three workarounds, one
+  for libCEED and two for PETSc (section 4.1).
 
-Timings of residual and Jacobian evaluations on the GPU are in section 6.2. Not done on
-the GPU: a solver that keeps everything on the GPU (the tests use SOR and LU, which PETSc
-runs on the CPU).
+Timings of residual and Jacobian evaluations on the GPU are in section 6.2. A solver
+setup that runs on the GPU (the production setup with Chebyshev/Jacobi instead of SOR
+smoothing) is in section 6.3. The tests themselves use SOR and LU, which PETSc runs on
+the CPU.
 
 ## 2. How the pieces map
 
@@ -220,15 +221,30 @@ the innermost loop of the corresponding PISM method. What changed relative to PI
     CPU backends are not affected. Workaround in `ceed_jacobian()`: if the operator was
     applied since the last assembly, apply it to a zero vector first.
 16. **PETSc 3.26.2, `seqaijcusparse`: the host copy of a matrix is stale after
-    `MatSetValuesCOO()`** (to report upstream once the routine is identified). Values
-    are set on the device. On one rank, PCMG with Galerkin coarse operators then
-    converges several times slower (119 instead of 20 KSP iterations in one test; no
-    convergence with tighter tolerances), with SOR and with Chebyshev/Jacobi smoothing,
-    so the coarse operator is the suspect. Matrices filled by `MatSetValues()` (the
-    native path) and `mpiaijcusparse` matrices are not affected. Workaround in
+    `MatSetValuesCOO()`** (to report upstream). Values are set on the device. On one
+    rank, PCMG with Galerkin coarse operators then converges several times slower (119
+    instead of 20 KSP iterations in one test; no convergence with tighter tolerances),
+    with SOR and with Chebyshev/Jacobi smoothing. What uses stale values is the diagonal
+    of the matrix (PCJacobi; presumably the inverse diagonal in SOR): with Chebyshev
+    smoothing and no preconditioner on multigrid levels (`-bp_mg_levels_pc_type none`)
+    a solve takes 97 KSP iterations with the workaround below and 94 without it, while
+    with Jacobi it does not converge without it. (Why 97 and 94 differ is not known.)
+    The PETSc routine was not looked at. Matrices filled by `MatSetValues()` (the native
+    path) and `mpiaijcusparse` matrices are not affected. Workaround in
     `ceed_jacobian()`: request read access to host arrays after `MatSetValuesCOO()`
     (default for sequential GPU matrices; `-coo_sync_host`).
-17. **Smaller things.** The options are `-bp_dm_vec_type cuda -bp_dm_mat_type
+17. **PETSc 3.26.2, `seqaijcusparse`: Galerkin products computed on the GPU lose the
+    block size** (to report upstream). PCMG's coarse operators `P^T A P` have block size
+    1 instead of 2. GAMG on the coarsest level then treats u and v as unrelated unknowns
+    and builds a hierarchy with half the rows and one near-null-space vector instead of
+    two: 179 instead of 43 KSP iterations in ISMIP-HOM C on a 100 x 100 x 10 grid, 906
+    instead of 77 on 200 x 200 x 10. Removing the block size on a CPU reproduces these
+    numbers exactly. Nothing fails, so tests comparing the two assembly paths cannot see
+    this; the `iterations.*` tests were added to catch it. Workaround: a KSP pre-solve
+    callback (`fix_level_block_sizes()` in `main.cc`) that sets block sizes of coarse
+    operators and rebuilds the coarse solver once. PISM itself would need the same on a
+    GPU.
+18. **Smaller things.** The options are `-bp_dm_vec_type cuda -bp_dm_mat_type
     aijcusparse` (the DM has the prefix `bp_`). PETSc refuses to run with an MPI
     library that is not GPU-aware unless `-use_gpu_aware_mpi 0` is set. Linking with
     conda compilers needs `-Wl,--allow-shlib-undefined`: `libceed.so` needs the driver's
@@ -330,11 +346,95 @@ Observations:
   PETSc's LU factorization of the coarse operator: the coarse solver needs attention
   before larger problems are solved on a GPU.
 
+### 6.3 A solver on the GPU
+
+`scripts/solve-bench.sh`: ISMIP-HOM C on a 200 x 200 x 10 grid (360,000 elements,
+800,000 unknowns) with the solver setup of real-geometry runs of PISM (Mz = 10,
+coarsening factor 3; FGMRES; 3 levels of multigrid with vertical semi-coarsening and
+Galerkin coarse operators; GMRES + GAMG on the coarsest level, rtol 1e-2, at most 50
+iterations; SNES and KSP rtol 1e-3; Eisenstat-Walker version 3), libCEED assembly. The
+only thing varied is the smoother: Richardson/SOR (production; PETSc runs SOR on the
+CPU) or Chebyshev/Jacobi (runs on the GPU).
+
+| | SNES / KSP iterations | run time | `SNESSolve` |
+|---|---|---|---|
+| 8 cores, SOR (the production setup) | 10 / 57 | 26.0 s | 24.4 s |
+| 8 cores, Chebyshev/Jacobi, 4 iterations | 10 / 77 | 33.6 s | 32.0 s |
+| GPU, SOR | 11 / 58 | 32.7 s | 24.0 s |
+| GPU, Chebyshev/Jacobi, 2 iterations | 11 / 121 | 13.8 s | 5.1 s |
+| GPU, Chebyshev/Jacobi, 4 iterations | 11 / 81 | 13.7 s | 4.9 s |
+
+(1 CPU core, SOR: 10 / 55; Chebyshev/Jacobi, 4 iterations: 10 / 77.)
+
+- With Chebyshev/Jacobi smoothing every part of the linear solve runs on the GPU
+  (`-log_view`: 100% of flops, a few MB of transfers), and the nonlinear solve is about
+  5 times faster than the production setup on 8 cores. Iteration counts are the ones
+  seen on CPUs, but only with the workaround of item 17 in section 4.1: without it the
+  GPU needed 906 instead of 81 KSP iterations.
+- Where the 4.9 s go: 11 Jacobian assemblies 1.4 s, 12 preconditioner setups 2.0 s (of
+  which GAMG 0.8 s), linear solves 1.4 s, 18 residual evaluations 0.08 s.
+- What still moves between the GPU and the CPU: 3.6 GB of Jacobian values copied to the
+  host (the workaround of item 16) and 2.2 GB during preconditioner setup. The copy is
+  needed with this smoother, too: with `-coo_sync_host 0` the first linear solve does
+  not converge in 10000 iterations.
+- The remaining 9 s of the run are one-time costs: initialization of CUDA, setup of
+  libCEED operators, just-in-time compilation, `MatSetPreallocationCOO()`.
+- SOR with matrices on the GPU makes no sense: 20 of 24 s are spent in `MatSOR` on one
+  core.
+- On CPUs Chebyshev/Jacobi is slower than SOR, as in earlier benchmarks of PISM.
+- ISMIP-HOM has no grounding line, no ice margin and constant thickness: this says
+  nothing yet about real geometries.
+
+The solver setup of `examples/ismip-hom/abcd` (`SETUP=ismip-hom`: GMRES; 2 levels of
+multigrid, Mz = 5, coarsening factor 4; one V-cycle of GAMG on the coarsest level;
+PETSc's default smoother, 2 iterations of Chebyshev/SOR; PETSc's default tolerances,
+1e-8 for SNES and 1e-5 for KSP), same problem on a 200 x 200 x 5 grid:
+
+| | SNES / KSP iterations | run time | `SNESSolve` |
+|---|---|---|---|
+| 8 cores, Chebyshev/SOR (as in the example) | 9 / 116 | 20.2 s | 19.4 s |
+| 8 cores, Chebyshev/Jacobi, 2 iterations | 14 / 320 | 29.8 s | 29.1 s |
+| 8 cores, Chebyshev/Jacobi, 4 iterations | 10 / 212 | 27.0 s | 26.3 s |
+| GPU, Chebyshev/Jacobi, 2 iterations | 14 / 319 | 9.1 s | 4.6 s |
+| GPU, Chebyshev/Jacobi, 4 iterations | 10 / 210 | 7.6 s | 3.4 s |
+
+- Iteration counts on the GPU are the ones seen on 8 cores. With 4 iterations of
+  Chebyshev/Jacobi the nonlinear solve on the GPU is 5.8 times faster than the setup of
+  the example on 8 cores (and 7.8 times faster than the same solver on 8 cores).
+- Where the 3.4 s go: linear solves 1.5 s, 11 preconditioner setups 1.2 s (of which GAMG
+  0.75 s), 10 Jacobian assemblies 0.64 s, 15 residual evaluations 0.06 s.
+- With 2 iterations of Chebyshev/Jacobi Newton's method needs 14 instead of 9 or 10
+  steps, on CPUs and on the GPU (not looked into).
+
+The two setups on the same grid (200 x 200 x 10, 3 levels, coarsening factor 3) and with
+the same tolerances (production), on the GPU. The setup of the example needs FGMRES
+here: with GMRES and these tolerances linear solves stop after one iteration and the
+line search fails.
+
+| | SNES / KSP iterations | `SNESSolve` | `KSPSolve` |
+|---|---|---|---|
+| production, Chebyshev/Jacobi, 2 iterations | 11 / 121 | 5.1 s | 1.5 s |
+| production, Chebyshev/Jacobi, 4 iterations | 11 / 81 | 4.9 s | 1.4 s |
+| ISMIP-HOM example + FGMRES, Chebyshev/Jacobi, 2 iterations | 10 / 108 | 4.3 s | 1.0 s |
+| ISMIP-HOM example + FGMRES, Chebyshev/Jacobi, 4 iterations | 11 / 81 | 4.7 s | 1.2 s |
+
+- One V-cycle of GAMG on the coarsest level is enough: linear solves are 15 to 35%
+  cheaper than with GMRES + GAMG to rtol 1e-2, with the same or a lower number of
+  iterations. At these tolerances this matters little, because Jacobian assembly (1.3 to
+  1.4 s) and preconditioner setup (1.9 to 2.0 s) take most of the time and are the same
+  in both setups.
+- On one CPU core (laptop, 100 x 100 x 5 and 100 x 100 x 10 grids) the setup of the
+  example is 20 to 50% faster than the production one with PETSc's default tolerances
+  and Chebyshev/Jacobi smoothing; with production tolerances the two take the same
+  time.
+- On the GPU the preconditioner setup is now the largest part of a solve with loose
+  tolerances. It is repeated for every Jacobian.
+
 ## 7. Open questions
 
-- On the GPU: what the per-time-step setup costs; a GPU-aware MPI; a smoother and a
-  coarse solver that run on the GPU; why libCEED's CPU assembly is slower than PISM's
-  loops at larger sizes.
+- On the GPU: what the per-time-step setup costs; a GPU-aware MPI and more than one
+  rank; whether the solver setup of section 6.3 holds up for real geometries; why
+  libCEED's CPU assembly is slower than PISM's loops at larger sizes.
 - Licensing: files lifted from PISM carry its GPL-3 headers. libCEED is BSD-2. Sharing
   this directory with libCEED developers as it is works; contributing parts of it to
   libCEED (e.g. as an example) would need the PISM authors to relicense those files.

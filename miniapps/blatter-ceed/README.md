@@ -23,7 +23,7 @@ See [PORTING_NOTES.md](PORTING_NOTES.md) for what was learned and what a port of
 ```bash
 cmake -S . -B build
 cmake --build build -j
-ctest --test-dir build -j 6            # all 321 tests: about 6 minutes
+ctest --test-dir build -j 6            # all 325 tests: about 6 minutes
 ctest --test-dir build -j 6 -LE long   # skip solves of 3D problems: about 4 minutes
 ```
 
@@ -45,23 +45,143 @@ cmake -S . -B build && cmake --build build -j
 
 ### On a machine with an NVIDIA GPU
 
-Tested with an RTX 3090, PETSc 3.26.2 from conda-forge (a `cuda13_real` build) and
-libCEED 1.1.2 built from source: all tests pass with `/gpu/cuda/gen` and `/gpu/cuda/ref`.
-Things to get right (see section 4.1 of `PORTING_NOTES.md`):
+Tested setup (all 265 tests pass, with `/gpu/cuda/gen` and `/gpu/cuda/ref`):
 
-- the CUDA toolkit must not be newer than what the driver supports (`nvidia-smi` prints
-  the version): pin `cuda-version` in a conda environment accordingly;
-- build libCEED for the GPU's architecture (`CUDA_TARGETS=sm_86` for an RTX 3090);
-- set `-use_gpu_aware_mpi 0` if MPI is not GPU-aware.
+| | |
+|---|---|
+| GPU, driver | RTX 3090 (compute capability 8.6), driver 580.196, which supports CUDA 13.0 |
+| PETSc | 3.26.2 from conda-forge, a `cuda13_real` build, with `cuda-version` pinned to 13.0 |
+| MPI | MPICH from conda-forge (not GPU-aware) |
+| libCEED | 1.1.2 built from source with `CUDA_TARGETS=sm_86` |
 
-`scripts/gpu-build.sh` builds libCEED (and PETSc, unless one with CUDA is found), then
-this mini-app, then runs the test suite on the GPU:
+What it took, step by step. Sections 4.1 and 6 of `PORTING_NOTES.md` have the details
+and the timings.
+
+**1. Check what the driver supports.**
 
 ```bash
+nvidia-smi                                                   # "CUDA Version" in the header
+nvidia-smi --query-gpu=compute_cap --format=csv,noheader     # 8.6 -> sm_86
+```
+
+No part of the software stack may use a CUDA toolkit newer than the "CUDA Version"
+reported here if its code gets recompiled by the driver at run time: the driver rejects
+it with `cudaErrorUnsupportedPtxVersion` (222).
+
+**2. Get a PETSc with CUDA.** We did not build PETSc: conda-forge has CUDA builds. PISM's
+development environment (`pism-dev`) does *not* contain one.
+
+```bash
+mamba create -n blatter-gpu -c conda-forge "petsc=*=cuda13_real*" "cuda-version=13.0" \
+    c-compiler cxx-compiler cmake make pkg-config python numpy
+mamba activate blatter-gpu                                   # sets PETSC_DIR
+grep PETSC_HAVE_CUDA $PETSC_DIR/include/petscconf.h          # has to print a line
+```
+
+- `cuda13_real*` selects a build for CUDA 13 with real scalars; `mamba search -c
+  conda-forge "petsc=*=cuda*"` lists what is available.
+- `cuda-version=13.0` is the pin from step 1. Without it conda installs the newest CUDA
+  13.x libraries (13.5 at the time) and PETSc fails with error 222 on a driver that
+  supports 13.0.
+- To build PETSc from source instead, configure it with `--with-cuda=1
+  --with-cuda-dir=...`. `scripts/gpu-build.sh` contains a configure command, but that
+  part was not run to the end.
+
+**3. Build libCEED with CUDA** using a CUDA toolkit installed on the machine (`CUDA_DIR`
+is the directory containing `bin/nvcc`):
+
+```bash
+git clone --depth 1 -b v1.1.2 https://github.com/CEED/libCEED.git
+make -C libCEED -j 8 CUDA_DIR=/usr/local/cuda CUDA_TARGETS=sm_86 OPT="-O3 -march=native"
+make -C libCEED install prefix=$HOME/local/blatter-gpu/ceed CUDA_DIR=/usr/local/cuda CUDA_TARGETS=sm_86
+```
+
+`CUDA_TARGETS` (from step 1) matters: without it `nvcc` compiles libCEED's own kernels
+for an older architecture, the driver recompiles them at run time, and this fails if
+`nvcc` is newer than the driver (here: 13.2 versus 13.0). libCEED's `/gpu/cuda/ref`
+backend does not notice the failure and assembles a Jacobian of zeros.
+
+**4. Build the mini-app and run the tests on the GPU.**
+
+```bash
+export PKG_CONFIG_PATH=$PETSC_DIR/lib/pkgconfig:$HOME/local/blatter-gpu/ceed/lib/pkgconfig:$PKG_CONFIG_PATH
 cmake -S . -B build-gpu \
   -DBLATTER_CEED_BACKENDS="/gpu/cuda/gen;/gpu/cuda/ref" \
   -DBLATTER_TEST_OPTIONS="-bp_dm_vec_type;cuda;-bp_dm_mat_type;aijcusparse;-use_gpu_aware_mpi;0"
+cmake --build build-gpu -j 8
+ctest --test-dir build-gpu -j 4          # 265 tests, about 8 minutes
 ```
+
+`scripts/gpu-build.sh` does steps 3 and 4 (run it in the environment created in step 2):
+
+```bash
+CUDA_DIR=/usr/local/cuda PREFIX=$HOME/local/blatter-gpu scripts/gpu-build.sh
+```
+
+**5. Run on the GPU.** Three groups of options:
+
+| Options | Meaning |
+|---|---|
+| `-assembly ceed -ceed /gpu/cuda/gen` | assemble residuals and Jacobians on the GPU (`/gpu/cuda/ref` works, too, and is slower) |
+| `-bp_dm_vec_type cuda -bp_dm_mat_type aijcusparse` | PETSc vectors and matrices on the GPU, so that the linear solver runs there. Note the prefix `bp_`: `-dm_vec_type` is ignored. |
+| `-use_gpu_aware_mpi 0` | needed if MPI is not GPU-aware: PETSc aborts without it. Alternatively: `export PETSC_OPTIONS="-use_gpu_aware_mpi 0"`. |
+
+A solver in which everything runs on the GPU: the solver setup of real-geometry runs of
+PISM with Chebyshev/Jacobi instead of SOR smoothing (PETSc runs SOR on the CPU). ISMIP-HOM
+C on a 200 x 200 x 10 grid:
+
+```bash
+mpiexec -n 1 ./build-gpu/blatter -options_file tests/reference/ismip-hom-c-010.opts \
+  -Mx 200 -My 200 -dx 50 -dy 50 -Mz 10 -coarsening_factor 3 \
+  -assembly ceed -ceed /gpu/cuda/gen \
+  -bp_dm_vec_type cuda -bp_dm_mat_type aijcusparse -use_gpu_aware_mpi 0 \
+  -bp_snes_rtol 1e-3 -bp_ksp_rtol 1e-3 -bp_snes_ksp_ew 1 -bp_snes_ksp_ew_version 3 \
+  -bp_ksp_type fgmres -bp_pc_type mg -bp_pc_mg_levels 3 \
+  -bp_mg_levels_ksp_type chebyshev -bp_mg_levels_pc_type jacobi -bp_mg_levels_ksp_max_it 4 \
+  -bp_mg_coarse_ksp_type gmres -bp_mg_coarse_ksp_rtol 1e-2 -bp_mg_coarse_ksp_max_it 50 \
+  -bp_mg_coarse_pc_type gamg \
+  -log_view -log_view_gpu_time
+```
+
+In the output of `-log_view` the last columns of each event show how much of it ran on
+the GPU ("GPU %F") and how much data was copied between the CPU and the GPU
+("CpuToGpu", "GpuToCpu": count and size in MB). With SOR smoothing `MatSOR` shows 0% and
+gigabytes of copies.
+
+The mini-app contains three workarounds for problems found on the GPU, one for libCEED
+and two for PETSc 3.26.2 (see `-coo_sync_host` and `-fix_level_block_sizes` below, and
+items 15 to 17 in section 4.1 of `PORTING_NOTES.md`). Without the PETSc ones a solve
+with a multigrid preconditioner still converges, but takes several times more
+iterations or does not converge at all.
+
+**6. Benchmarks.**
+
+```bash
+# residual and Jacobian evaluations: native, libCEED on the CPU, libCEED on the GPU
+NP=8 scripts/bench.sh build-gpu/blatter
+
+# complete solves: iteration counts, times, PETSc's per-event timings
+scripts/solve-bench.sh build-gpu/blatter 200                               # GPU, 1 rank
+TARGET=cpu NP=8 scripts/solve-bench.sh build-gpu/blatter 200               # 8 cores
+SETUP=ismip-hom CONFIGS="cheb2 cheb4" scripts/solve-bench.sh build-gpu/blatter 200
+```
+
+`solve-bench.sh` knows two solver setups (`SETUP=production`, the one of real-geometry
+runs of PISM, and `SETUP=ismip-hom`, the one of `examples/ismip-hom/abcd`) and three
+smoothers (`CONFIGS`: `sor`, `cheb2`, `cheb4`); see the comment at the top of the script.
+
+**Problems we ran into:**
+
+| Symptom | Cause and fix |
+|---|---|
+| `Unknown vector type: cuda` | PETSc was built without CUDA (e.g. the one in `pism-dev`, found through `PETSC_DIR` set by conda): step 2 |
+| `-dm_vec_type`, `-dm_mat_type` reported as unused options | use `-bp_dm_vec_type`, `-bp_dm_mat_type` |
+| link errors: `libcuda.so.1 ... not found`, undefined `cuLaunchKernel` etc. | `libceed.so` needs the driver's `libcuda.so.1`, which is outside of the sysroot of conda's linker; `CMakeLists.txt` adds `-Wl,--allow-shlib-undefined` on Linux |
+| `PETSc is configured with GPU support, but your MPI is not GPU-aware` | `-use_gpu_aware_mpi 0` on the command line, in `PETSC_OPTIONS` or in `BLATTER_TEST_OPTIONS` (tests) |
+| `cudaErrorUnsupportedPtxVersion` (222), e.g. in `MatSetValuesCOO()` | a CUDA toolkit newer than the driver: pin `cuda-version` (step 2) and set `CUDA_TARGETS` (step 3) |
+| `-verify_only` with `/gpu/cuda/ref`: Jacobians differ by a relative 1.0 | libCEED's kernels failed to load without an error message: `CUDA_TARGETS` (step 3) |
+| `cudaErrorMemoryAllocation` in a factorization | a direct (LU) coarse solver on a large grid does not fit into GPU memory: use `-bp_mg_coarse_pc_type gamg` |
+| many more KSP iterations than on a CPU | see the workarounds above; `-bp_ksp_view` shows the block size (`bs=2`) of coarse-level matrices. The `iterations.*` tests check this. |
 
 ## Running
 
@@ -90,6 +210,7 @@ Options (see also `./build/blatter -help`):
 | `-benchmark N` | time N residual and N Jacobian evaluations instead of solving (see `scripts/bench.sh`) |
 | `-ceed` | libCEED resource, e.g. `/cpu/self/opt/blocked`, `/gpu/cuda/gen` |
 | `-coo_sync_host` | (ceed) copy Jacobian values from the GPU to the host after each assembly; default: on for sequential GPU matrices (works around a PETSc issue, see `PORTING_NOTES.md`) |
+| `-fix_level_block_sizes` | set block sizes of coarse-level operators of the multigrid preconditioner; default: on (works around a PETSc issue with GPU matrices, see `PORTING_NOTES.md`) |
 | `-jacobian_mf` | libCEED: apply the Jacobian matrix-free (the assembled matrix is used to build the preconditioner) |
 | `-picard` | Picard linearization instead of Newton's method |
 | `-verify`, `-verify_only` | compare operators of the two paths at a random state |
@@ -124,6 +245,7 @@ scripts/
   compare.py                compares a saved solution to a reference
   gpu-build.sh              PETSc + libCEED + mini-app on a CUDA machine
   bench.sh                  time residual and Jacobian evaluations (native, libCEED on CPU and GPU)
+  solve-bench.sh            complete solves with two solver setups and GPU-capable smoothers: iterations and timings
 tests/
   CMakeLists.txt            the test matrix
   run_test.py               test driver

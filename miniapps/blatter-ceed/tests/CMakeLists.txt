@@ -10,6 +10,7 @@
 #   solve.*      solutions versus PISM (reference/*.npz, see scripts/make_reference.py)
 #   pair.*       libCEED versus native: solutions and iteration counts, same solver options
 #   rate.*       convergence rates of verification tests
+#   iterations.* iteration counts of a solver setup that can run on a GPU
 #
 # To run on a GPU configure with (for example)
 #
@@ -220,6 +221,32 @@ run(pair pseudo_plastic 1 ismip-hom-d-010 --tolerance 1e-9 -- -ceed ${default_ba
   -sliding_law pseudo_plastic -sliding_q 0.25 -sliding_u_threshold 1e18)
 run(pair regularized_coulomb 1 ismip-hom-d-010 --tolerance 1e-9 -- -ceed ${default_backend} ${lu}
   -sliding_law regularized_coulomb -sliding_q 0.25 -sliding_u_threshold 1e18)
+
+### Iteration counts
+
+# The solver setup of real-geometry runs of PISM (FGMRES, 3 levels of multigrid, GMRES +
+# GAMG on the coarsest level, loose tolerances) with Chebyshev/Jacobi instead of SOR
+# smoothing, so that all of it can run on a GPU (see scripts/solve-bench.sh).
+#
+# All the tests above pass with a preconditioner that is weaker than it should be, as
+# long as it is weak for both assembly paths. This happened on a GPU: see item 17 in
+# section 4.1 of PORTING_NOTES.md. On CPUs this solve takes 18 KSP iterations (1 and 2
+# ranks, both assembly paths) and 53 or more if coarse-level operators lose their block
+# size.
+set(gamg
+  -bp_snes_rtol 1e-3 -bp_ksp_rtol 1e-3 -bp_snes_ksp_ew 1 -bp_snes_ksp_ew_version 3
+  -bp_ksp_type fgmres -bp_pc_type mg -bp_pc_mg_galerkin both
+  -bp_pc_mg_levels 3 -coarsening_factor 2 # Mz = 5
+  -bp_mg_levels_ksp_type chebyshev -bp_mg_levels_pc_type jacobi -bp_mg_levels_ksp_max_it 4
+  -bp_mg_coarse_ksp_type gmres -bp_mg_coarse_ksp_rtol 1e-2 -bp_mg_coarse_ksp_max_it 50
+  -bp_mg_coarse_pc_type gamg)
+
+foreach(assembly native ceed)
+  foreach(np 1 2)
+    run(iterations gamg:${assembly}:np${np} ${np} ismip-hom-c-010 --max-ksp 27 --
+      -assembly ${assembly} -ceed ${default_backend} ${gamg})
+  endforeach()
+endforeach()
 
 ### Convergence rates of verification tests
 

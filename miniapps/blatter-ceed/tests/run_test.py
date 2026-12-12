@@ -4,6 +4,7 @@
   run_test.py [common options] solve CASE [-- solver options]
   run_test.py [common options] pair  CASE [-- solver options]
   run_test.py [common options] rate  COARSE FINE [-- solver options]
+  run_test.py [common options] iterations CASE [-- solver options]
 
 solve: run a case and compare the solution to the one computed by PISM itself (stored
        in reference/CASE.npz). If the case has an exact solution, also compare the
@@ -14,6 +15,12 @@ pair:  run a case with "-assembly native" and "-assembly ceed" using the same so
 
 rate:  run two cases (two grid resolutions) of a verification test and check the
        convergence rate, estimated the same way as in PISM's test/blatter_verification.py.
+
+iterations: run a case using given solver options (tolerances included) and check that
+       the number of KSP iterations does not exceed --max-ksp, a number recorded on a
+       CPU plus some slack. The other tests compare the two assembly paths to each
+       other, so they cannot detect a preconditioner that is weaker than it should be
+       on some hardware (a GPU).
 
 Needs NumPy only.
 """
@@ -165,6 +172,18 @@ def rate(args, options):
     return ok
 
 
+def iterations(args, options):
+    if args.max_ksp is None:
+        raise RuntimeError("iterations: --max-ksp is required")
+    result = run(args, args.cases[0], options, tight=False)
+
+    ok = check(result.reason.startswith("CONVERGED"), "solver: {}".format(result.reason))
+    ok &= check(result.ksp <= args.max_ksp,
+                "KSP iterations: {} (allowed: {}), SNES iterations: {}".format(
+                    result.ksp, args.max_ksp, result.snes))
+    return ok
+
+
 if __name__ == "__main__":
     argv = sys.argv[1:]
     options = []
@@ -182,9 +201,10 @@ if __name__ == "__main__":
     parser.add_argument("--error-tolerance", type=float, default=1e-3, help="tolerance for errors (solve)")
     parser.add_argument("--ksp-slack", type=int, default=0, help="allowed difference of KSP iteration counts (pair)")
     parser.add_argument("--min-rate", type=float, default=2.0, help="required convergence rate (rate)")
-    parser.add_argument("command", choices=["solve", "pair", "rate"])
+    parser.add_argument("--max-ksp", type=int, default=None, help="allowed number of KSP iterations (iterations)")
+    parser.add_argument("command", choices=["solve", "pair", "rate", "iterations"])
     parser.add_argument("cases", nargs="+")
     args = parser.parse_args(argv)
 
-    success = {"solve": solve, "pair": pair, "rate": rate}[args.command](args, options)
+    success = {"solve": solve, "pair": pair, "rate": rate, "iterations": iterations}[args.command](args, options)
     sys.exit(0 if success else 1)

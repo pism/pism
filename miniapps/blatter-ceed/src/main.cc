@@ -33,6 +33,8 @@ static const char help[] =
     "  -verify             compare native and libCEED residuals and Jacobians at a random state\n"
     "  -verify_only        stop after -verify (no solve)\n"
     "  -benchmark <N>      time N residual and N Jacobian evaluations instead of solving\n"
+    "  -fix_level_block_sizes <b>  set block sizes of coarse-level operators of PCMG (default:\n"
+    "                      true; works around a PETSc issue with GPU matrices)\n"
     "  -o <file>           save the solution (PETSc binary Vec, natural ordering)\n"
     "  -bp_...             solver options (the same prefix as in PISM)\n"
     "See config_from_options() in grid.cc for grid and physical parameters.\n\n";
@@ -126,6 +128,90 @@ static PetscErrorCode vector_difference(Vec a, Vec b, Vec rows, Vec work, PetscR
  * Compare the libCEED port to the native code at the operator level: residuals and
  * Jacobians (Newton and Picard; assembled and matrix-free) evaluated at the same state.
  */
+/*! Discard and rebuild the preconditioner used on the coarsest level of PCMG `pc`. */
+static PetscErrorCode rebuild_coarse_solver(PC pc) {
+  PetscFunctionBeginUser;
+  KSP coarse;
+  PC  coarse_pc;
+  Mat A, P;
+  PetscCall(PCMGGetCoarseSolve(pc, &coarse));
+  PetscCall(KSPGetPC(coarse, &coarse_pc));
+  // PCReset() releases operators: keep them
+  PetscCall(KSPGetOperators(coarse, &A, &P));
+  PetscCall(PetscObjectReference((PetscObject)A));
+  PetscCall(PetscObjectReference((PetscObject)P));
+  PetscCall(PCReset(coarse_pc));
+  PetscCall(KSPSetOperators(coarse, A, P));
+  PetscCall(MatDestroy(&A));
+  PetscCall(MatDestroy(&P));
+  PetscCall(KSPSetUp(coarse));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*!
+ * Make sure that coarse-level operators of the multigrid preconditioner have the block
+ * size of the fine-level one (2: u and v).
+ *
+ * PCMG computes Galerkin coarse operators as products P^T A P. With PETSc 3.26.2 products
+ * of `seqaijcusparse` matrices computed on a GPU do not inherit the block size. Algebraic
+ * multigrid (GAMG) on the coarsest level then treats u and v as unrelated unknowns and
+ * builds a much weaker preconditioner (4 to 12 times more iterations in ISMIP-HOM C).
+ *
+ * This is a KSP "pre-solve" callback. It sets up the preconditioner, corrects block
+ * sizes and, if the coarsest operator was changed, rebuilds its preconditioner. Coarse
+ * operators are re-used by PCMG, so this happens once.
+ */
+static PetscErrorCode fix_level_block_sizes(KSP ksp, Vec /*b*/, Vec /*x*/, void * /*ctx*/) {
+  PetscFunctionBeginUser;
+
+  PC        pc;
+  PetscBool is_mg = PETSC_FALSE;
+  PetscCall(KSPGetPC(ksp, &pc));
+  PetscCall(PetscObjectTypeCompare((PetscObject)pc, PCMG, &is_mg));
+  if (not is_mg) {
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+
+  // creates coarse-level operators
+  PetscCall(KSPSetUp(ksp));
+
+  Mat      A, P;
+  PetscInt bs = 1, levels = 0;
+  PetscCall(KSPGetOperators(ksp, &A, &P));
+  PetscCall(MatGetBlockSize(P, &bs));
+  PetscCall(PCMGGetLevels(pc, &levels));
+
+  PetscBool fix = PETSC_TRUE;
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-fix_level_block_sizes", &fix, NULL));
+  if (not fix) {
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+
+  bool coarsest_changed = false;
+  for (PetscInt l = 0; l < levels - 1; ++l) {
+    KSP      smoother;
+    Mat      Al, Pl;
+    PetscInt level_bs = 1;
+    PetscCall(PCMGGetSmoother(pc, l, &smoother));
+    PetscCall(KSPGetOperators(smoother, &Al, &Pl));
+    PetscCall(MatGetBlockSize(Pl, &level_bs));
+    if (level_bs != bs) {
+      PetscCall(MatSetBlockSize(Pl, bs));
+      if (Al != Pl) {
+        PetscCall(MatSetBlockSize(Al, bs));
+      }
+      if (l == 0) {
+        coarsest_changed = true;
+      }
+    }
+  }
+
+  if (coarsest_changed) {
+    PetscCall(rebuild_coarse_solver(pc));
+  }
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 /*!
  * Time `N` evaluations of the residual and of the Jacobian (the path selected by
  * -assembly) at a random perturbation of a uniform flow.
@@ -485,6 +571,11 @@ static PetscErrorCode run(PetscBool *success) {
     }
 
     PetscCall(SNESSetFromOptions(snes));
+    {
+      KSP ksp;
+      PetscCall(SNESGetKSP(snes, &ksp));
+      PetscCall(KSPSetPreSolve(ksp, fix_level_block_sizes, NULL));
+    }
 
     if (benchmark > 0) {
       PetscCall(benchmark_operators(&app, snes, benchmark));
