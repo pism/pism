@@ -197,8 +197,8 @@ the innermost loop of the corresponding PISM method. What changed relative to PI
 11. **Two latent defects in `src/util/fem/Element.cc`** were found while lifting the
     element code (`dot()` added instead of multiplying its z terms; the top/bottom face
     normal had the wrong sign in x and y). Neither affected Blatter results, both are
-    fixed on the branch `aaschwanden/fix-fem-dot-and-face-normals`, and the lifted code
-    here has the corrected versions.
+    fixed in PISM's `dev` branch (pull request 603), and the lifted code here has the
+    corrected versions.
 12. **Marine-margin faces at Dirichlet boundaries.** In the CFBC test PISM's
     `marine_boundary()` flags faces at *both* ends of the domain; contributions of faces
     at the Dirichlet end land in rows that are overwritten. The libCEED path does the
