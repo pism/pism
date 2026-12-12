@@ -12,8 +12,11 @@ sharing everything else (grid, problem setup, the SNES solver, error norms, outp
 - `-assembly ceed`: [libCEED](https://github.com/CEED/libCEED) operators (CPU and GPU).
   Reproduces the native path to round-off.
 
-It runs the ISMIP-HOM experiments A, B, C, D and all five Blatter verification tests from
-PISM (`test/blatter_verification.py`): XY, XZ, XZ-CFBC, XZ-Halfar, XZ-van der Veen.
+It runs the ISMIP-HOM experiments A, B, C, D, all five Blatter verification tests from
+PISM (`test/blatter_verification.py`): XY, XZ, XZ-CFBC, XZ-Halfar, XZ-van der Veen, and a
+synthetic marine ice sheet (`-problem marine`) with a grounding line, an ice shelf and a
+calving front, which needs PISM's 100-point quadrature at grounding lines and on
+partially submerged faces.
 
 See [PORTING_NOTES.md](PORTING_NOTES.md) for what was learned and what a port of the solver
 *inside* PISM would need.
@@ -23,7 +26,7 @@ See [PORTING_NOTES.md](PORTING_NOTES.md) for what was learned and what a port of
 ```bash
 cmake -S . -B build
 cmake --build build -j
-ctest --test-dir build -j 6            # all 325 tests: about 6 minutes
+ctest --test-dir build -j 6            # all 359 tests: about 6 minutes
 ctest --test-dir build -j 6 -LE long   # skip solves of 3D problems: about 4 minutes
 ```
 
@@ -45,7 +48,8 @@ cmake -S . -B build && cmake --build build -j
 
 ### On a machine with an NVIDIA GPU
 
-Tested setup (all 265 tests pass, with `/gpu/cuda/gen` and `/gpu/cuda/ref`):
+Tested setup (with `/gpu/cuda/gen` and `/gpu/cuda/ref`; 265 tests passed before the
+marine case and its 22 tests were added):
 
 | | |
 |---|---|
@@ -109,7 +113,7 @@ cmake -S . -B build-gpu \
   -DBLATTER_CEED_BACKENDS="/gpu/cuda/gen;/gpu/cuda/ref" \
   -DBLATTER_TEST_OPTIONS="-bp_dm_vec_type;cuda;-bp_dm_mat_type;aijcusparse;-use_gpu_aware_mpi;0"
 cmake --build build-gpu -j 8
-ctest --test-dir build-gpu -j 4          # 265 tests, about 8 minutes
+ctest --test-dir build-gpu -j 4          # 287 tests, about 9 minutes
 ```
 
 `scripts/gpu-build.sh` does steps 3 and 4 (run it in the environment created in step 2):
@@ -203,7 +207,7 @@ Options (see also `./build/blatter -help`):
 
 | Option | Meaning |
 |---|---|
-| `-problem` | `ismip_hom_a` ... `ismip_hom_d`, `xy`, `xz`, `cfbc`, `halfar`, `vanderveen` |
+| `-problem` | `ismip_hom_a` ... `ismip_hom_d`, `xy`, `xz`, `cfbc`, `halfar`, `vanderveen`, `marine` |
 | `-Mx`, `-My`, `-Mz`, `-dx`, `-dy`, `-x_min`, `-y_min` | the grid (node counts, spacing in meters) |
 | `-L` | ISMIP-HOM: domain size in meters |
 | `-assembly` | `native` (default) or `ceed` |

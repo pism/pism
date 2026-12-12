@@ -1,6 +1,7 @@
 #!/bin/bash
-# Solve ISMIP-HOM problems with several solver configurations and report iteration counts,
-# run time and where PETSc spent it (-log_view), to compare solvers on CPUs and GPUs.
+# Solve a problem (ISMIP-HOM, or the synthetic marine ice sheet) with several solver
+# configurations and report iteration counts, run time and where PETSc spent it
+# (-log_view), to compare solvers on CPUs and GPUs.
 #
 # Usage:
 #
@@ -8,7 +9,8 @@
 #
 # uses an M x M x Mz grid (default: M = 100; Mz depends on SETUP). Environment variables:
 #
-#   CASE     reference case, i.e. a file in tests/reference (default: ismip-hom-c-010)
+#   CASE     reference case, i.e. a file in tests/reference (default: ismip-hom-c-010).
+#            marine-41 has a grounding line, an ice shelf and a calving front.
 #   SETUP    "production" (default) or "ismip-hom": see below
 #   CONFIGS  smoothers (see below; default: "sor cheb2 cheb4")
 #   CF       coarsening factor (default: see below)
@@ -21,6 +23,8 @@
 #            /gpu/cuda/gen and PETSc's cuda vectors and aijcusparse matrices.
 #   NP       number of MPI ranks (default: 1)
 #   EXTRA    additional options
+#   ASSEMBLY "ceed" (default) or "native" (CPU only; uses re-discretized coarse operators
+#            unless EXTRA contains "-bp_pc_mg_galerkin both")
 #   LOGDIR   keep complete outputs (with -log_view) in this directory
 #
 # Setups (all use multigrid with semi-coarsening in the vertical direction and Galerkin
@@ -62,6 +66,7 @@ NP=${NP:-1}
 CASE=${CASE:-ismip-hom-c-010}
 CONFIGS=${CONFIGS:-"sor cheb2 cheb4"}
 EXTRA=${EXTRA:-}
+ASSEMBLY=${ASSEMBLY:-ceed}
 
 if [ -z "${TARGET:-}" ]; then
   TARGET=cpu
@@ -73,6 +78,10 @@ fi
 dir=$(cd "$(dirname "$0")/.." && pwd)
 opts=$dir/tests/reference/$CASE.opts
 L=$(awk '$1 == "-L" { print $2 }' "$opts")
+if [ -z "$L" ]; then
+  # cases without -L (marine-41): keep the size of the domain
+  L=$(awk '$1 == "-Mx" { M = $2 } $1 == "-dx" { dx = $2 } END { print M * dx }' "$opts")
+fi
 dx=$(awk -v L="$L" -v M="$M" 'BEGIN { printf "%.10f", L / M }')
 
 case $TARGET in
@@ -121,7 +130,7 @@ for c in $CONFIGS; do
   log=$logdir/$CASE-$SETUP-$c-$TARGET.log
   # shellcheck disable=SC2046,SC2086
   mpiexec -n "$NP" "$exe" -options_file "$opts" -Mx "$M" -My "$M" -dx "$dx" -dy "$dx" -Mz "$Mz" \
-    -assembly ceed $target $(config "$c") $EXTRA -log_view > "$log" 2>&1 || true
+    -assembly "$ASSEMBLY" $target $(config "$c") $EXTRA -log_view > "$log" 2>&1 || true
 
   echo
   echo "== $c"

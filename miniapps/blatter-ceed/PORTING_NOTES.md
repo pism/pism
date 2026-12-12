@@ -11,7 +11,7 @@ Done and tested on CPUs (macOS/arm64, PETSc 3.26.2, MPICH, libCEED 1.1.2; backen
 
 | Check | Result |
 |---|---|
-| Native path versus PISM, all 18 reference cases (ISMIP-HOM A-D at L = 10 and 80 km; XY, XZ, CFBC, Halfar, van der Veen at two resolutions each) | velocities agree to 1e-10 or better (relative, max norm; most cases 1e-13 to 1e-15) |
+| Native path versus PISM, all 19 reference cases (ISMIP-HOM A-D at L = 10 and 80 km; XY, XZ, CFBC, Halfar, van der Veen at two resolutions each; a synthetic marine ice sheet) | velocities agree to 1e-10 or better (relative, max norm; most cases 1e-13 to 1e-15) |
 | Errors of verification tests (versus exact solutions) | equal to PISM's; convergence rates >= 2 |
 | libCEED versus native: residual at a random state | 1e-14 or better |
 | libCEED versus native: assembled Jacobian (Newton and Picard) | 1e-14 or better (Frobenius norm) |
@@ -21,7 +21,7 @@ Done and tested on CPUs (macOS/arm64, PETSc 3.26.2, MPICH, libCEED 1.1.2; backen
 | libCEED versus native: solutions, same solver options | 1e-9 or better; the same number of SNES iterations |
 | libCEED solutions versus PISM | same as the native path |
 
-All of this is in `ctest`: 325 tests, all passing. (On a heavily loaded machine a few
+All of this is in `ctest`: 359 tests, all passing. (On a heavily loaded machine a few
 parallel tests timed out or ended with an MPICH error in `MPI_Finalize` after printing
 correct results; they pass when rerun.)
 
@@ -32,6 +32,7 @@ MPICH, not GPU-aware; libCEED 1.1.2 built from source; backends `/gpu/cuda/gen` 
 4 ranks sharing the one GPU):
 
 - the same test suite, configured for the two CUDA backends: 265 tests, all passing.
+  (This was before the marine case was added: its 22 GPU tests have not been run yet.)
   Operator-level agreement with the native (CPU) code is the same as on CPUs: residuals
   and Jacobians to 1e-14 or better, matrix-free versus assembled to 1e-15;
 - no changes to QFunctions were needed. The driver code needed three workarounds, one
@@ -137,17 +138,30 @@ the innermost loop of the corresponding PISM method. What changed relative to PI
    numbering once; then every Newton step is `CeedOperatorLinearAssemble()` +
    `MatSetValuesCOO()`. A composite operator (volume + basal) is assembled in one call.
    Off-process entries are fine (the COO interface communicates them).
-4. **Quadrature at grounding lines and partially submerged faces is not ported.** PISM
-   switches to a 100-point rule in elements containing the grounding line (sliding) and
-   on lateral faces crossing sea level (ocean pressure). The libCEED path stops with an
-   error if such an element or face is present *and* the corresponding term is active.
-   None of the nine test problems needs it (the van der Veen test has partially
-   submerged faces, but its lateral load is a manufactured one, and there the two rules
-   give the same result). A port would add a second basal and a second lateral
-   sub-operator over just those faces, using a basis with the 10x10 rule
-   (`CeedBasisCreateTensorH1()` with custom quadrature points and weights). The
-   QFunctions would not change: they already evaluate the floatation criterion and the
-   water depth at quadrature points.
+4. **Quadrature at grounding lines and partially submerged faces.** PISM switches from
+   the 2x2 Gaussian quadrature to a 10x10 midpoint rule where the integrand is
+   discontinuous: on bottom faces of elements containing the grounding line (basal
+   sliding stops where ice floats) and on lateral faces crossing sea level (the ocean
+   pressure). In a real geometry this is every grounding-line cell and one face in every
+   column at a calving front. In libCEED this is a second basal and a second lateral
+   sub-operator over just those faces, with a basis that has the same nodes and the
+   10x10 rule (`CeedBasisCreateTensorH1()` with custom quadrature points and weights;
+   `create_face_basis()` in `ceed/setup.cc`). Restrictions select the faces; the lists
+   are built on the host using PISM's own predicates (`grounding_line()`,
+   `partially_submerged_face()`). QFunctions are the same for both rules: they evaluate
+   the floatation criterion and the water depth at quadrature points. A composite
+   operator with sub-operators that use different quadratures is assembled in one call,
+   as before.
+
+   None of PISM's Blatter tests exercises this with real physics (the van der Veen test
+   has partially submerged faces, but its lateral load is a manufactured one), so the
+   test case `marine-41` was added: a synthetic marine ice sheet with an ice margin on
+   land, a grounding line and a calving front that are not aligned with the grid, solved
+   by PISM's `Blatter` class as it is used in real runs. On a 41 x 41 x 5 grid it has 45
+   grounding-line faces and 51 partially submerged faces. Both assembly paths reproduce
+   PISM's solution to 1e-14 (relative), and the libCEED residual and Jacobian agree with
+   the native ones to 4e-15. With the 2x2 Gaussian rule on these faces the residual is
+   off by 6e-3 and the Jacobian by 1e-3, so the tests would notice.
 5. **Multigrid.** PISM rediscretizes on coarse levels. For libCEED this would mean
    operators (restrictions, quadrature data) on every level. Galerkin coarse operators
    need nothing from libCEED (only the vertical interpolation PISM already provides) and
@@ -276,8 +290,9 @@ In rough order:
 3. **Callbacks:** `ceed_function()` and `ceed_jacobian()` replace
    `Blatter::function_callback()` and `jacobian_callback()` (plain `SNESSetFunction()` /
    `SNESSetJacobian()` instead of the DMDA-local versions).
-4. **Margin quadrature** (item 4 above): required for real geometries with floating ice.
-   This is the main missing piece of physics.
+4. **Margin quadrature** (item 4 above): ported. The lists of grounding-line and
+   partially submerged faces change with the geometry, i.e. are a part of the per-time-step
+   setup of item 2.
 5. **Solver logic around SNES** is untouched by the port and can stay:
    `Blatter::parameter_continuation()` and the retry logic in `update_impl()` only need
    `CeedOperatorSetContextDouble()` for `viscosity_eps`.
@@ -396,7 +411,10 @@ CPU) or Chebyshev/Jacobi (runs on the GPU).
   core.
 - On CPUs Chebyshev/Jacobi is slower than SOR, as in earlier benchmarks of PISM.
 - ISMIP-HOM has no grounding line, no ice margin and constant thickness: this says
-  nothing yet about real geometries.
+  nothing yet about real geometries. A first data point on CPUs: the production setup
+  solves the synthetic marine ice sheet (`CASE=marine-41`, 101 x 101 x 10 nodes) in 19
+  SNES / 19 KSP iterations with SOR and in 14 / 20 with 4 iterations of
+  Chebyshev/Jacobi. Not run on a GPU yet.
 
 The solver setup of `examples/ismip-hom/abcd` (`SETUP=ismip-hom`: GMRES; 2 levels of
 multigrid, Mz = 5, coarsening factor 4; one V-cycle of GAMG on the coarsest level;

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate reference solutions for the Blatter mini-app using PISM itself.
 
-Runs ISMIP-HOM A-D and the five Blatter verification tests through PISM's Python
-bindings (re-using the setup code in test/blatter_verification.py), with tight solver
+Runs ISMIP-HOM A-D, the five Blatter verification tests and a synthetic marine ice sheet
+through PISM's Python bindings (re-using the setup code in test/blatter_verification.py), with tight solver
 tolerances, and saves for each case
 
   <case>.npz   u, v on the solver's (My, Mx, Mz) grid, PISM's error norm(s)
@@ -11,7 +11,9 @@ tolerances, and saves for each case
 Usage (from an environment with PISM's Python bindings):
 
   PYTHONPATH=<pism-build>/site-packages PETSC_OPTIONS="-config <pism-build>/pism_config.nc" \
-      python make_reference.py <pism-source-dir> <output-dir>
+      python make_reference.py <pism-source-dir> <output-dir> [marine]
+
+("marine": only the synthetic marine ice sheet.)
 """
 import os
 import sys
@@ -288,8 +290,112 @@ def ismip_hom(test, L, M):
         config.import_from(saved)
 
 
+def marine(M):
+    """A synthetic marine ice sheet with a grounding line and a calving front (see the
+    class Marine in src/problems.cc), solved by PISM's Blatter solver as it is used in
+    real-geometry runs. This is the only case that uses PISM's 100-point quadrature at
+    grounding lines (sliding) and on partially submerged faces (ocean pressure).
+    """
+    saved = PISM.config_from_options(ctx.com, ctx.unit_system)
+    saved.import_from(config)
+
+    config.set_flag("basal_resistance.pseudo_plastic.enabled", True)
+    config.set_number("basal_resistance.pseudo_plastic.q", 0.25)
+    config.set_number("basal_resistance.pseudo_plastic.u_threshold", 100.0)
+    config.set_string("stress_balance.blatter.flow_law", "isothermal_glen")
+    config.set_number("stress_balance.blatter.Glen_exponent", 3.0)
+    config.set_number("flow_law.isothermal_Glen.ice_softness",
+                      PISM.util.convert(1e-16, "Pa-3 year-1", "Pa-3 s-1"))
+    config.set_number("constants.ice.density", 910.0)
+    config.set_number("constants.sea_water.density", 1028.0)
+    # blatter_verification.py sets this to zero; ice-free columns need PISM's default
+    config.set_number("stress_balance.ice_free_thickness_standard", 10.0)
+    config.set_number("constants.standard_gravity", 9.81)
+
+    options = {"-bp_pc_type": "mg", "-bp_pc_mg_levels": "2", "-bp_mg_coarse_pc_type": "lu",
+               "-bp_ksp_type": "gmres"}
+    options.update(tight)
+    for k, v in options.items():
+        opt.setValue(k, v)
+
+    try:
+        dx = 1e3
+        P = PISM.GridParameters(config)
+        P.Lx = M * dx / 2.0
+        P.Ly = M * dx / 2.0
+        P.x0 = P.Lx
+        P.y0 = P.Ly
+        P.periodicity = PISM.Y_PERIODIC
+        P.z = PISM.DoubleVector(np.linspace(0, 2000, 201))
+        P.Mx = M
+        P.My = M
+        P.ownership_ranges_from_options(config, ctx.size)
+
+        grid = PISM.Grid(ctx.ctx, P)
+        geometry = PISM.Geometry(grid)
+        enthalpy = PISM.Array3D(grid, "enthalpy", PISM.WITHOUT_GHOSTS, grid.z())
+        enthalpy.set(0.0)
+        yield_stress = PISM.Scalar(grid, "tauc")
+        yield_stress.set(1e5)
+
+        # The mini-app places the node (i, j) at (x_min + i * dx, y_min + j * dy) and
+        # defines the geometry in terms of distances from (x_min, y_min).
+        Lx = (grid.Mx() - 1) * grid.dx()
+        Ly = grid.My() * grid.dy()
+
+        def bed(x, y):
+            return 300.0 - 1000.0 * (x / Lx) + 50.0 * np.cos(2.0 * np.pi * y / Ly)
+
+        def thickness(x, y):
+            xi = x / Lx
+            front = 0.75 + 0.075 * np.sin(2.0 * np.pi * y / Ly)
+            if xi < 0.1 or xi > front:
+                return 0.0
+            if xi < 0.3:
+                return 900.0 * (xi - 0.1) / 0.2
+            return max(300.0, 900.0 - 2000.0 * (xi - 0.3))
+
+        with PISM.vec.Access([geometry.ice_thickness, geometry.bed_elevation]):
+            for (i, j) in grid.points():
+                x = i * grid.dx()
+                y = j * grid.dy()
+                geometry.ice_thickness[i, j] = thickness(x, y)
+                geometry.bed_elevation[i, j] = bed(x, y)
+
+        geometry.sea_level_elevation.set(0.0)
+        geometry.ensure_consistency(0.0)
+
+        Mz = 5
+        coarsening_factor = 2
+        model = PISM.Blatter(grid, Mz, coarsening_factor)
+        captured["model"] = model
+        captured["Mz"] = Mz
+        captured["coarsening_factor"] = coarsening_factor
+
+        model.init()
+
+        inputs = PISM.StressBalanceInputs()
+        inputs.geometry = geometry
+        inputs.basal_yield_stress = yield_stress
+        inputs.enthalpy = enthalpy
+
+        model.update(inputs, True)
+
+        save("marine-{}".format(M), "marine", [], extra={"-tauc": 1e5})
+    finally:
+        for k in options:
+            opt.delValue(k)
+        config.import_from(saved)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 3 and sys.argv[3] == "marine":
+        # only the marine case
+        marine(41)
+        sys.exit(0)
+
     verification_tests()
+    marine(41)
     for test in "ABCD":
         ismip_hom(test, 10e3, 41)
         ismip_hom(test, 80e3, 41)

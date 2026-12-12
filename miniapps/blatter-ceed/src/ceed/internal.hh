@@ -46,6 +46,8 @@ struct CeedData {
 
   //! numbers of elements and faces owned by this rank
   PetscInt n_elements = 0, n_basal = 0, n_top = 0, n_lateral = 0;
+  //! faces that use the 10x10 quadrature (not counted above)
+  PetscInt n_basal_margin = 0, n_lateral_margin = 0;
 
   //! parameters of pointwise physics
   CeedQFunctionContext context = nullptr;

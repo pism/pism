@@ -22,7 +22,7 @@ static const char help[] =
     "Runs ISMIP-HOM experiments A-D and PISM's Blatter verification tests using either the\n"
     "element loops lifted from PISM (-assembly native) or libCEED operators (-assembly ceed).\n\n"
     "Options:\n"
-    "  -problem <name>     ismip_hom_{a,b,c,d}, xy, xz, cfbc, halfar, vanderveen\n"
+    "  -problem <name>     ismip_hom_{a,b,c,d}, xy, xz, cfbc, halfar, vanderveen, marine\n"
     "  -assembly <type>    native (default) or ceed\n"
     "  -ceed <resource>    libCEED resource, e.g. /cpu/self or /gpu/cuda (default: /cpu/self)\n"
     "  -jacobian_mf        (ceed) apply the Jacobian matrix-free; the assembled matrix is used\n"

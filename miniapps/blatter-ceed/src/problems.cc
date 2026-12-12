@@ -17,13 +17,15 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
-/* Problem definitions: ISMIP-HOM experiments A-D and the Blatter verification tests.
+/* Problem definitions: ISMIP-HOM experiments A-D, the Blatter verification tests and a
+ * synthetic marine ice sheet.
  *
  * PISM sources: pism/stressbalance/blatter/ismip-hom/BlatterISMIPHOM.cc,
  * pism/stressbalance/blatter/verification/BlatterTest*.cc, with the input fields from
  * examples/ismip-hom/abcd/run-ismiphom.py and test/blatter_verification.py.
  */
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -428,6 +430,59 @@ private:
   double m_B, m_H0, m_V0, m_Q0, m_rho_ice, m_alpha, m_g;
 };
 
+/*!
+ * A synthetic marine ice sheet (not one of PISM's tests; no exact solution): an ice margin
+ * on land, grounded ice, an ice shelf and open water, with a grounding line and a calving
+ * front that are not aligned with the grid. Periodic in the y direction; no Dirichlet
+ * nodes, so PISM's Blatter solver can run it as is (see scripts/make_reference.py).
+ *
+ * This is the only problem here that has what real geometries have: elements containing
+ * the grounding line (basal sliding) and partially submerged faces at the calving front
+ * (ocean pressure), i.e. the two places where PISM uses its 100-point quadrature.
+ *
+ * Lengths are relative to the size of the domain, measured from (x_min, y_min). With
+ * the default 40 km: the ice margin is 4 km, the grounding line 23 to 25 km and the
+ * calving front 27 to 33 km from x_min.
+ */
+class Marine : public Problem {
+public:
+  Marine(const Config &config) : Problem(config) {
+    y_periodic = true;
+
+    m_Lx = (config.Mx - 1) * config.dx;
+    m_Ly = config.My * config.dy;
+
+    PetscReal tauc = 1e5;
+    PetscOptionsGetReal(NULL, NULL, "-tauc", &tauc, NULL);
+    m_tauc = tauc;
+  }
+  std::string name() const {
+    return "synthetic marine ice sheet";
+  }
+  double bed(double x, double y) const {
+    double xi = (x - m_config.x_min) / m_Lx, eta = (y - m_config.y_min) / m_Ly;
+    return 300.0 - 1000.0 * xi + 50.0 * cos(2.0 * M_PI * eta);
+  }
+  double thickness(double x, double y) const {
+    double xi = (x - m_config.x_min) / m_Lx, eta = (y - m_config.y_min) / m_Ly;
+
+    double front = 0.75 + 0.075 * sin(2.0 * M_PI * eta);
+    if (xi < 0.1 or xi > front) {
+      return 0.0;
+    }
+    if (xi < 0.3) {
+      return 900.0 * (xi - 0.1) / 0.2;
+    }
+    return std::max(300.0, 900.0 - 2000.0 * (xi - 0.3));
+  }
+  double tauc(double, double) const {
+    return m_tauc;
+  }
+
+private:
+  double m_Lx, m_Ly, m_tauc;
+};
+
 std::unique_ptr<Problem> create_problem(const std::string &name, const Config &config) {
   if (name == "ismip_hom_a") {
     return std::unique_ptr<Problem>(new ISMIPHOM(config, 'A'));
@@ -455,6 +510,9 @@ std::unique_ptr<Problem> create_problem(const std::string &name, const Config &c
   }
   if (name == "vanderveen") {
     return std::unique_ptr<Problem>(new TestvanderVeen(config));
+  }
+  if (name == "marine") {
+    return std::unique_ptr<Problem>(new Marine(config));
   }
   throw std::runtime_error("unknown problem: " + name);
 }

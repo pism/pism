@@ -12,6 +12,9 @@
 #   rate.*       convergence rates of verification tests
 #   iterations.* iteration counts of a solver setup that can run on a GPU
 #
+# "marine" in a test name: the case that needs the 100-point quadrature at grounding lines
+# and calving fronts.
+#
 # To run on a GPU configure with (for example)
 #
 #   -DBLATTER_CEED_BACKENDS="/gpu/cuda/gen;/gpu/cuda/ref"
@@ -39,14 +42,20 @@ set(run_test ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_test.py
 set(cases
   ismip-hom-a-010 ismip-hom-a-080 ismip-hom-b-010 ismip-hom-b-080
   ismip-hom-c-010 ismip-hom-c-080 ismip-hom-d-010 ismip-hom-d-080
-  xy-11 xy-21 xz-11 xz-21 cfbc-11 cfbc-21 halfar-17 halfar-33 vanderveen-41 vanderveen-81)
+  xy-11 xy-21 xz-11 xz-21 cfbc-11 cfbc-21 halfar-17 halfar-33 vanderveen-41 vanderveen-81
+  marine-41)
+
+# marine-41 is a synthetic marine ice sheet solved by PISM's Blatter solver as it is used
+# in real-geometry runs. It is the only case with elements containing the grounding line
+# and with partially submerged faces at a calving front, where PISM (and both assembly
+# paths here) use the 100-point quadrature.
 
 # one case of each kind (used to keep the number of tests under control)
-set(short_list ismip-hom-b-010 ismip-hom-c-010 xy-11 xz-11 cfbc-11 halfar-17 vanderveen-41)
+set(short_list ismip-hom-b-010 ismip-hom-c-010 xy-11 xz-11 cfbc-11 halfar-17 vanderveen-41 marine-41)
 
 # the same, but replacing the 3D ISMIP-HOM C with its flow-line version (D), which is much
 # cheaper to solve using a direct solver
-set(short_list_lu ismip-hom-b-010 ismip-hom-d-010 xy-11 xz-11 cfbc-11 halfar-17 vanderveen-41)
+set(short_list_lu ismip-hom-b-010 ismip-hom-d-010 xy-11 xz-11 cfbc-11 halfar-17 vanderveen-41 marine-41)
 
 # Solvers.
 #
@@ -73,6 +82,8 @@ function(mg_options case result)
     set(${result} ${mg} -bp_pc_mg_levels 3 PARENT_SCOPE) # Mz = 17 or 33, C = 2
   elseif(case MATCHES "^xz")
     set(${result} ${mg} -coarsening_factor 2 -bp_pc_mg_levels 2 PARENT_SCOPE) # Mz = 11 or 21
+  elseif(case MATCHES "^marine")
+    set(${result} ${mg} -bp_pc_mg_levels 2 PARENT_SCOPE) # Mz = 5, C = 2
   else()
     # XY, van der Veen: Mz = 2. CFBC: PISM's test does not use multigrid; the problem is
     # linear and its errors are tiny (1e-12 m/s), so it needs a linear solve that is
@@ -132,7 +143,7 @@ endforeach()
 # pseudo-plastic law with q = 1). Here tauc is not physical, but that does not matter
 # when comparing two implementations of the same formulas.
 foreach(law plastic pseudo_plastic regularized_coulomb)
-  foreach(case ismip-hom-c-010 xz-11 vanderveen-41)
+  foreach(case ismip-hom-c-010 xz-11 vanderveen-41 marine-41)
     foreach(backend ${BLATTER_CEED_BACKENDS})
       verify(${law}:${case}:${backend} 2 ${case} -ceed ${backend}
         -sliding_law ${law} -sliding_q 0.25 -sliding_u_threshold 3.17e-6)
