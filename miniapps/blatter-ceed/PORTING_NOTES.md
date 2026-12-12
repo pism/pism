@@ -695,6 +695,20 @@ Times of a step are the ones of the third step; the first one includes one-time 
   solver and the same iteration counts). Section 6.2 has the likely reason: on this
   machine Jacobian assembly by libCEED on CPUs is two times slower than PISM's loops.
   Not confirmed with `-log_view` for these runs.
+- PISM itself (`examples/ismip-hom/benchmark/ismiphom_solve.py`, same problem, same
+  options, 8 cores of the same machine) needs 42.5 s and 9 Newton steps for its solve,
+  not 17 s. This is not overhead: if the initial guess is zero (the first solve of a
+  run) PISM turns the Eisenstat-Walker method off and solves linear systems to
+  `stress_balance.blatter.relative_convergence` (1e-5), whatever `-bp_ksp_rtol` says
+  (`Blatter::update_impl()`). `MatSOR` and `MatMult` cost the same per call in both
+  programs; PISM calls them 3.3 and 4 times more often. With these tolerances
+  (`TOL="-bp_snes_rtol 1e-3 -bp_ksp_rtol 1e-5"`) the native path reproduces PISM: on a
+  100 x 100 x 10 grid and 4 cores of the laptop both need 9 Newton steps and 116 linear
+  iterations (the same number in every Newton step), 10.0 s and 10.3 s. With
+  Eisenstat-Walker: 10 and 35.
+- So the table above is about solves from a zero initial guess with the tolerances PISM
+  uses in later time steps. Neither that nor PISM's first solve is a time step of a
+  run, which starts from the previous velocity.
 - Caveats: "PISM's assembly" is the native path of this mini-app, not PISM; ISMIP-HOM C
   has no margins, no grounding line and no ice-free areas; one GPU is compared to 8
   cores of the same workstation, not to a node of a cluster.
