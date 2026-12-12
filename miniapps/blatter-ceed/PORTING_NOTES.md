@@ -669,6 +669,36 @@ parentheses:
 - The whole run on one rank takes 13.2 s (ISMIP-HOM C) and 8.9 s (marine), i.e. 2 and 2.6
   times the solve: the setup of section 6.4 again.
 
+### 6.6 A time step on 8 cores and on the GPU
+
+`scripts/cpu-gpu-compare.sh`: ISMIP-HOM C, 200 x 200 x 10 nodes, three emulated time
+steps on the workstation with the RTX 3090; every run keeps its matrix and its solver
+(`-keep_solver`; `-fixed_matrix` in libCEED runs). The solver is the production setup;
+rows differ in the assembly, in the smoother and (the last row) in the coarse solver.
+Times of a step are the ones of the third step; the first one includes one-time costs.
+
+| | SNES / KSP | first step | a step | of which solve | speed-up |
+|---|---|---|---|---|---|
+| PISM's assembly, 8 cores, SOR, re-discretized coarse operators (PISM's defaults) | 11 / 72 | 21.3 s | 21.0 s | 20.2 s | 1 |
+| PISM's assembly, 8 cores, SOR, Galerkin coarse operators | 10 / 57 | 17.3 s | 16.8 s | 16.0 s | 1.3 |
+| libCEED, 8 cores, SOR | 10 / 57 | 24.1 s | 22.3 s | 20.5 s | 0.9 |
+| libCEED, GPU, Chebyshev/Jacobi, 4 iterations | 11 / 81 | 13.4 s | 3.8 s | 3.2 s | 5.4 |
+| libCEED, GPU, Chebyshev/Jacobi, 2 iterations, one V-cycle of GAMG on the coarsest level | 10 / 108 | 12.9 s | 3.3 s | 2.6 s | 6.4 |
+
+- A time step on the GPU is 5.4 to 6.4 times cheaper than with PISM's defaults on 8
+  cores, and 4.4 to 5.1 times cheaper than PISM run with Galerkin coarse operators (the
+  option used in production runs).
+- The first step on the GPU costs 13 s, of which about 10 s are one-time costs
+  (initialization of CUDA, just-in-time compilation, creation of the matrix, the first
+  symbolic matrix products). This is paid once per run.
+- libCEED on CPUs is slower than PISM's loops here (22.3 s and 16.8 s with the same
+  solver and the same iteration counts). Section 6.2 has the likely reason: on this
+  machine Jacobian assembly by libCEED on CPUs is two times slower than PISM's loops.
+  Not confirmed with `-log_view` for these runs.
+- Caveats: "PISM's assembly" is the native path of this mini-app, not PISM; ISMIP-HOM C
+  has no margins, no grounding line and no ice-free areas; one GPU is compared to 8
+  cores of the same workstation, not to a node of a cluster.
+
 ## 7. Open questions
 
 - On the GPU: several GPUs (section 6.5 has one GPU shared by several ranks); whether
