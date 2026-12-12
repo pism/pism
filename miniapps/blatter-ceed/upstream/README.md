@@ -1,7 +1,7 @@
 # Drafts of upstream bug reports (nothing here was submitted)
 
-Four problems found while running the mini-app on a GPU (`PORTING_NOTES.md`, section
-4.1). libCEED uses GitHub issues; PETSc uses GitLab issues
+Five problems found while running the mini-app on a GPU (`PORTING_NOTES.md`, sections
+4.1 and 6.4). libCEED uses GitHub issues; PETSc uses GitLab issues
 (https://gitlab.com/petsc/petsc/-/issues), not GitHub.
 
 | Draft | For | Already reported? | Ready? |
@@ -10,8 +10,9 @@ Four problems found while running the mini-app on a GPU (`PORTING_NOTES.md`, sec
 | `libceed-2-assembly-after-apply.md` | libCEED | the CPU version was (#1947, fixed by #1948); the GPU question asked there was never answered | yes: the reproducer shows it on the GPU |
 | `petsc-1-galerkin-block-size.md` | PETSc | no; related merge requests !8098, !8143 | yes: the reproducer confirms the problem and its cause on the GPU |
 | `petsc-2-ptap-after-coo.md` | PETSc | possibly: issue #2018 looks related (read it first, then decide between a new issue and a comment there) | yes: the reproducer shows it on the GPU |
+| `petsc-3-axpy-compressed-row.md` | PETSc | no (searched 2026-12-12) | yes: the reproducer shows it on the GPU |
 
-The search for existing reports (2026-12-11) used the GitHub and GitLab search APIs with
+The search for existing reports (2026-12-11; 2026-12-12 for `petsc-3`) used the GitHub and GitLab search APIs with
 the queries listed in each draft. Issue and merge request numbers come from that
 automated search: open them before citing.
 
@@ -49,4 +50,15 @@ PETSc (`petsc-1` and `petsc-2`):
 mpicc -o petsc-coo-galerkin petsc-coo-galerkin.c $(pkg-config --cflags --libs PETSc) -lm
 gpu="-dm_mat_type aijcusparse -dm_vec_type cuda"
 for extra in "" "-host_values" "-sync_host" "-use_setvalues"; do echo "#### $extra"; ./petsc-coo-galerkin $gpu $extra; done
+```
+
+`petsc-axpy-compressed-row.c` was run on the GPU (2026-12-12): `MatAXPY()` and
+`MatAYPX()` with `SUBSET_NONZERO_PATTERN` fail with `cudaErrorIllegalAddress` if `X` uses
+compressed row storage (87.5% of its rows are empty); with half of the rows empty and
+with `DIFFERENT_NONZERO_PATTERN` the results are right (`petsc-3`). The first three
+commands fail, the last two do not:
+
+```bash
+mpicc -o petsc-axpy-compressed-row petsc-axpy-compressed-row.c $(pkg-config --cflags --libs PETSc) -lm
+for extra in "" "-aypx" "-y_empty_rows" "-keep 2" "-different_pattern"; do echo "#### $extra"; ./petsc-axpy-compressed-row -mat_type aijcusparse -log_view_gpu_time $extra 2>&1 | grep -E "^[XYMFr(]|cuda error|#[1-6] "; done
 ```
