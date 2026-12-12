@@ -14,7 +14,7 @@
 # To run on a GPU configure with (for example)
 #
 #   -DBLATTER_CEED_BACKENDS="/gpu/cuda/gen;/gpu/cuda/ref"
-#   -DBLATTER_TEST_OPTIONS="-dm_vec_type;cuda;-dm_mat_type;aijcusparse"
+#   -DBLATTER_TEST_OPTIONS="-bp_dm_vec_type;cuda;-bp_dm_mat_type;aijcusparse;-use_gpu_aware_mpi;0"
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 

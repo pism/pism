@@ -56,6 +56,8 @@ struct CeedData {
   CeedOperator op_jacobian = nullptr;
   //! context field used to switch between Newton and Picard linearizations
   CeedContextFieldLabel newton_label = nullptr;
+  //! true if `op_jacobian` was applied since it was last assembled (see ceed_jacobian())
+  bool jacobian_applied = false;
 
   //! wrappers of PETSc local vectors (input and output of an operator)
   CeedVector x = nullptr, y = nullptr;

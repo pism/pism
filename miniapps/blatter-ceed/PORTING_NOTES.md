@@ -25,10 +25,20 @@ All of this is in `ctest`: 321 tests, all passing. (On a heavily loaded machine 
 parallel tests timed out or ended with an MPICH error in `MPI_Finalize` after printing
 correct results; they pass when rerun.)
 
-Not done: GPU runs. The code is written for them (QFunctions follow libCEED's rules for
-just-in-time compilation; vectors are passed to libCEED using the memory type PETSc
-reports; the Jacobian is assembled using PETSc's COO interface), but none of it has been
-run on a GPU yet. `scripts/gpu-build.sh` is the (untested) recipe.
+Done and tested on a GPU (Linux, NVIDIA RTX 3090, driver 580.196 supporting CUDA 13.0;
+PETSc 3.26.2 from conda-forge, build `cuda13_real`, with `cuda-version` pinned to 13.0;
+MPICH, not GPU-aware; libCEED 1.1.2 built from source; backends `/gpu/cuda/gen` and
+`/gpu/cuda/ref`; PETSc vectors of type `cuda`, matrices of type `aijcusparse`; 1, 2 and
+4 ranks sharing the one GPU):
+
+- the same test suite, configured for the two CUDA backends: 261 tests, all passing.
+  Operator-level agreement with the native (CPU) code is the same as on CPUs: residuals
+  and Jacobians to 1e-14 or better, matrix-free versus assembled to 1e-15;
+- no changes to QFunctions were needed. The driver code needed two workarounds, one for
+  libCEED and one for PETSc (section 4.1).
+
+Not done on the GPU: timings, and a solver that keeps everything on the GPU (the tests
+use SOR and LU, which PETSc runs on the CPU).
 
 ## 2. How the pieces map
 
@@ -179,6 +189,51 @@ the innermost loop of the corresponding PISM method. What changed relative to PI
     same (the mask removes them). Harmless, but it means "number of lateral faces" is
     not "length of the calving front".
 
+### 4.1 Found on the GPU
+
+13. **The CUDA toolkit must not be newer than the driver, anywhere.** The driver here
+    supports CUDA 13.0. Code compiled by a newer toolkit and recompiled by the driver at
+    run time is rejected with `cudaErrorUnsupportedPtxVersion` (222). This happened
+    twice: with conda-forge's PETSc, whose CUDA libraries default to the newest 13.x
+    (fix: pin `cuda-version=13.0`), and with libCEED's own precompiled kernels built by a
+    CUDA 13.2 `nvcc` (next item).
+14. **libCEED, `/gpu/cuda/ref`: failed kernel launches are not detected** (to report
+    upstream). The wrappers in `backends/cuda-ref/kernels/cuda-ref-vector.cu`
+    (`CeedDeviceSetValue_Cuda()` etc.) launch kernels and return 0 without checking
+    `cudaGetLastError()`. When these kernels could not be loaded (item 13),
+    `CeedOperatorLinearAssemble()` returned a Jacobian that was zero at free nodes
+    without any error; the error surfaced later in PETSc's `MatSetValuesCOO()`, which
+    does check. Building libCEED with `CUDA_TARGETS=sm_86` (the architecture of the GPU;
+    `nvcc` targets an older one by default) avoids run-time recompilation of these
+    kernels. `scripts/gpu-build.sh` does this.
+15. **libCEED, `/gpu/cuda/ref`: assembly after an application of the same operator is
+    wrong** (to report upstream). `CeedOperatorLinearAssembleQFunctionCore_Cuda()` feeds
+    unit vectors to the QFunction through views of the storage of active inputs at
+    quadrature points (`impl->q_vecs_in[]`). This storage is zeroed during the first
+    assembly only; in later ones each step sets one component to 1 and resets the
+    previous one, assuming that the rest is zero. `CeedOperatorApplyAdd_Cuda()` writes
+    the active input to the same storage, so an assembly that follows an application
+    (matrix-free Jacobian plus an assembled preconditioner) uses polluted inputs if an
+    active input has more than two components. Here: a relative error of 5e-7 in the
+    assembled matrix after an application to a vector of size 3e-6. `/gpu/cuda/gen` and
+    CPU backends are not affected. Workaround in `ceed_jacobian()`: if the operator was
+    applied since the last assembly, apply it to a zero vector first.
+16. **PETSc 3.26.2, `seqaijcusparse`: the host copy of a matrix is stale after
+    `MatSetValuesCOO()`** (to report upstream once the routine is identified). Values
+    are set on the device. On one rank, PCMG with Galerkin coarse operators then
+    converges several times slower (119 instead of 20 KSP iterations in one test; no
+    convergence with tighter tolerances), with SOR and with Chebyshev/Jacobi smoothing,
+    so the coarse operator is the suspect. Matrices filled by `MatSetValues()` (the
+    native path) and `mpiaijcusparse` matrices are not affected. Workaround in
+    `ceed_jacobian()`: request read access to host arrays after `MatSetValuesCOO()`
+    (default for sequential GPU matrices; `-coo_sync_host`).
+17. **Smaller things.** The options are `-bp_dm_vec_type cuda -bp_dm_mat_type
+    aijcusparse` (the DM has the prefix `bp_`). PETSc refuses to run with an MPI
+    library that is not GPU-aware unless `-use_gpu_aware_mpi 0` is set. Linking with
+    conda compilers needs `-Wl,--allow-shlib-undefined`: `libceed.so` needs the driver's
+    `libcuda.so.1`, which is outside of conda's sysroot (`CMakeLists.txt` adds this on
+    Linux).
+
 ## 5. What a port inside PISM needs
 
 In rough order:
@@ -238,8 +293,8 @@ Observations:
 
 ## 7. Open questions
 
-- GPU results: which backends work, how assembly and operator application compare to the
-  CPU, what the per-time-step setup costs.
+- GPU timings: how assembly and operator application compare to the CPU, what the
+  per-time-step setup costs; a GPU-aware MPI; a smoother that runs on the GPU.
 - Licensing: files lifted from PISM carry its GPL-3 headers. libCEED is BSD-2. Sharing
   this directory with libCEED developers as it is works; contributing parts of it to
   libCEED (e.g. as an example) would need the PISM authors to relicense those files.

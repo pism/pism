@@ -45,13 +45,22 @@ cmake -S . -B build && cmake --build build -j
 
 ### On a machine with an NVIDIA GPU
 
-See `scripts/gpu-build.sh`: it builds PETSc with CUDA and libCEED with `CUDA_DIR`, then
+Tested with an RTX 3090, PETSc 3.26.2 from conda-forge (a `cuda13_real` build) and
+libCEED 1.1.2 built from source: all tests pass with `/gpu/cuda/gen` and `/gpu/cuda/ref`.
+Things to get right (see section 4.1 of `PORTING_NOTES.md`):
+
+- the CUDA toolkit must not be newer than what the driver supports (`nvidia-smi` prints
+  the version): pin `cuda-version` in a conda environment accordingly;
+- build libCEED for the GPU's architecture (`CUDA_TARGETS=sm_86` for an RTX 3090);
+- set `-use_gpu_aware_mpi 0` if MPI is not GPU-aware.
+
+`scripts/gpu-build.sh` builds libCEED (and PETSc, unless one with CUDA is found), then
 this mini-app, then runs the test suite on the GPU:
 
 ```bash
 cmake -S . -B build-gpu \
   -DBLATTER_CEED_BACKENDS="/gpu/cuda/gen;/gpu/cuda/ref" \
-  -DBLATTER_TEST_OPTIONS="-dm_vec_type;cuda;-dm_mat_type;aijcusparse"
+  -DBLATTER_TEST_OPTIONS="-bp_dm_vec_type;cuda;-bp_dm_mat_type;aijcusparse;-use_gpu_aware_mpi;0"
 ```
 
 ## Running
@@ -79,6 +88,7 @@ Options (see also `./build/blatter -help`):
 | `-L` | ISMIP-HOM: domain size in meters |
 | `-assembly` | `native` (default) or `ceed` |
 | `-ceed` | libCEED resource, e.g. `/cpu/self/opt/blocked`, `/gpu/cuda/gen` |
+| `-coo_sync_host` | (ceed) copy Jacobian values from the GPU to the host after each assembly; default: on for sequential GPU matrices (works around a PETSc issue, see `PORTING_NOTES.md`) |
 | `-jacobian_mf` | libCEED: apply the Jacobian matrix-free (the assembled matrix is used to build the preconditioner) |
 | `-picard` | Picard linearization instead of Newton's method |
 | `-verify`, `-verify_only` | compare operators of the two paths at a random state |

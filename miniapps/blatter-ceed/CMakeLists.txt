@@ -44,5 +44,12 @@ add_executable(blatter
 target_include_directories(blatter PRIVATE src src/ceed)
 target_link_libraries(blatter PRIVATE PkgConfig::PETSC PkgConfig::CEED MPI::MPI_CXX MPI::MPI_C)
 
+# libCEED's CUDA backends need the NVIDIA driver's libcuda.so.1. Linkers of toolchains with
+# their own sysroot (conda compilers, for example) cannot find it and then refuse to link
+# because of unresolved symbols *in libceed.so*. It is found at run time.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(blatter PRIVATE LINKER:--allow-shlib-undefined)
+endif()
+
 enable_testing()
 add_subdirectory(tests)

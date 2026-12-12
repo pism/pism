@@ -27,6 +27,8 @@ static const char help[] =
     "  -ceed <resource>    libCEED resource, e.g. /cpu/self or /gpu/cuda (default: /cpu/self)\n"
     "  -jacobian_mf        (ceed) apply the Jacobian matrix-free; the assembled matrix is used\n"
     "                      to build the preconditioner\n"
+    "  -coo_sync_host <b>  (ceed) copy Jacobian values from the GPU to the host after each\n"
+    "                      assembly (default: true for sequential GPU matrices)\n"
     "  -picard             use the Picard linearization instead of Newton's method\n"
     "  -verify             compare native and libCEED residuals and Jacobians at a random state\n"
     "  -verify_only        stop after -verify (no solve)\n"

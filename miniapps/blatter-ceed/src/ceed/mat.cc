@@ -48,6 +48,7 @@ PetscErrorCode ceed_mult(Mat A, Vec dX, Vec Y) {
 
   if (d->op_jacobian != nullptr) {
     PetscCall(ceed_apply(d, d->op_jacobian, d->X_local, d->Y_local));
+    d->jacobian_applied = true;
   } else {
     PetscCall(VecZeroEntries(d->Y_local));
   }
@@ -73,7 +74,7 @@ PetscErrorCode ceed_create_matrices(BlatterApp *app, PetscBool matrix_free, Mat 
   PetscFunctionBeginUser;
   CeedData *d = app->ceed;
 
-  // DMCreateMatrix() gives us the right type (-dm_mat_type), sizes and parallel layout;
+  // DMCreateMatrix() gives us the right type (-bp_dm_mat_type), sizes and parallel layout;
   // the sparsity pattern comes from libCEED.
   PetscCall(DMSetMatrixPreallocateSkip(app->da, PETSC_TRUE));
   PetscCall(DMCreateMatrix(app->da, J));
@@ -141,6 +142,18 @@ PetscErrorCode ceed_jacobian(SNES snes, Vec X, Mat A, Mat J, void *ctx) {
   }
 
   if (d->op_jacobian != nullptr) {
+    // Work around a bug in libCEED 1.1.2 (/gpu/cuda/ref): assembly uses the storage of
+    // active inputs at quadrature points to feed unit vectors to QFunctions, but zeroes
+    // it only the first time. Applying the operator writes to the same storage, so an
+    // assembly following an application starts with leftover data and gives wrong
+    // values. Applying the operator to zero clears it. (`X_local` is not needed any
+    // more: the state was copied above.)
+    if (d->jacobian_applied) {
+      PetscCall(VecZeroEntries(d->X_local));
+      PetscCall(ceed_apply(d, d->op_jacobian, d->X_local, d->Y_local));
+      d->jacobian_applied = false;
+    }
+
     double newton = app->use_picard ? 0.0 : 1.0;
     PetscCallCeed(ceed, CeedOperatorSetContextDouble(d->op_jacobian, d->newton_label, &newton));
 
@@ -158,6 +171,35 @@ PetscErrorCode ceed_jacobian(SNES snes, Vec X, Mat A, Mat J, void *ctx) {
     PetscCallCeed(ceed, CeedVectorGetArrayRead(d->coo_values, mem_type, &values));
     PetscCall(MatSetValuesCOO(J, values, INSERT_VALUES));
     PetscCallCeed(ceed, CeedVectorRestoreArrayRead(d->coo_values, &values));
+  }
+
+  // MatSetValuesCOO() of GPU matrix types updates values on the device only. With a
+  // sequential matrix (PETSc 3.26.2, seqaijcusparse) something in the setup of PCMG with
+  // Galerkin coarse operators then uses the host copy without updating it: the solver
+  // still converges, but needs several times more iterations. Asking for read access to
+  // the host arrays copies values back, so that the host and device copies agree.
+  //
+  // This is the default for sequential GPU matrices; -coo_sync_host overrides it.
+  {
+    PetscBool seq = PETSC_FALSE, mpi = PETSC_FALSE;
+    PetscCall(PetscObjectBaseTypeCompare((PetscObject)J, MATSEQAIJ, &seq));
+    PetscCall(PetscObjectBaseTypeCompare((PetscObject)J, MATMPIAIJ, &mpi));
+
+    PetscBool sync = (mem_type == CEED_MEM_DEVICE and seq) ? PETSC_TRUE : PETSC_FALSE;
+    PetscCall(PetscOptionsGetBool(NULL, NULL, "-coo_sync_host", &sync, NULL));
+    if (sync) {
+      Mat blocks[2] = {J, NULL};
+      if (mpi) {
+        PetscCall(MatMPIAIJGetSeqAIJ(J, &blocks[0], &blocks[1], NULL));
+      }
+      for (Mat B : blocks) {
+        if ((seq or mpi) and B != NULL) {
+          const PetscScalar *a;
+          PetscCall(MatSeqAIJGetArrayRead(B, &a));
+          PetscCall(MatSeqAIJRestoreArrayRead(B, &a));
+        }
+      }
+    }
   }
 
   if (A != J) {
