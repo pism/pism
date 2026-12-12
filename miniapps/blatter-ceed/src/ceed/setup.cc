@@ -77,7 +77,27 @@ struct ElementLists {
   //! faces that need the 10x10 quadrature: bottom faces of elements containing the
   //! grounding line and partially submerged lateral faces (not included in the lists above)
   std::vector<CeedInt> basal_margin, lateral_margin;
+  //! elements in `volume` and columns of faces in `basal` and `basal_margin` in the
+  //! numbering of all the elements (columns) of the grid owned by this rank: see
+  //! setup_coo_fixed()
+  std::vector<CeedInt> volume_id, basal_id, basal_margin_id;
 };
+
+//! number of values in a block computed by libCEED, as seen by setup_coo_fixed()
+const CeedInt coo_chunk = 64;
+
+/*! Entry `l` of the matrix of an element with `P` nodes, in the order used by libCEED
+ *  (CeedOperatorLinearAssembleSymbolic()): `l = ((c_in * 2 + c_out) * P + i) * P + j` is
+ *  the derivative of the component `c_out` of the residual at the node `i` with respect
+ *  to the component `c_in` of the solution at the node `j`.
+ *
+ * Returns the row and the column as indices into a local vector.
+ */
+inline void element_entry(const CeedInt *nodes, int P, int l, PetscInt *row, PetscInt *column) {
+  int j = l % P, i = (l / P) % P, c_out = (l / (P * P)) % 2, c_in = l / (2 * P * P);
+  *row    = 2 * nodes[i] + c_out;
+  *column = 2 * nodes[j] + c_in;
+}
 
 /*! Basis for Q1 quadrilateral faces with `Q1d` x `Q1d` quadrature points: the Gaussian
  *  quadrature if `Q1d` is 2, the midpoint rule (fem::Q1QuadratureN in PISM) otherwise.
@@ -195,6 +215,9 @@ PetscErrorCode create_element_lists(BlatterApp *app, ElementLists &result) {
         continue;
       }
 
+      // the number of this column of elements among all the columns owned by this rank
+      const CeedInt column = (CeedInt)((j - info.ys) * info.xm + (i - info.xs));
+
       for (int k = 0; k < info.mz - 1; k++) {
 
         for (int c3 = 0; c3 < 2; ++c3) {
@@ -204,6 +227,7 @@ PetscErrorCode create_element_lists(BlatterApp *app, ElementLists &result) {
             }
           }
         }
+        result.volume_id.push_back(column * (CeedInt)(info.mz - 1) + k);
 
         for (int n = 0; n < Nk; ++n) {
           auto I = element.local_to_global(i, j, k, n);
@@ -218,13 +242,15 @@ PetscErrorCode create_element_lists(BlatterApp *app, ElementLists &result) {
           }
 
           // PISM uses more quadrature points in elements containing the grounding line
-          auto &list = grounding_line(floatation) ? result.basal_margin : result.basal;
+          bool  margin = grounding_line(floatation);
+          auto &list   = margin ? result.basal_margin : result.basal;
 
           for (int b = 0; b < 2; ++b) {
             for (int a = 0; a < 2; ++a) {
               list.push_back(node(i + a, j + b, k));
             }
           }
+          (margin ? result.basal_margin_id : result.basal_id).push_back(column);
         }
 
         // lateral boundary (see fem::q13d::incident_nodes for the order of faces)
@@ -930,6 +956,237 @@ PetscErrorCode setup_coo(BlatterApp *app) {
 }
 
 //! the Ceed object kept by ceed_destroy(app, true)
+/*!
+ * -fixed_matrix: a Jacobian matrix that does not depend on the geometry.
+ *
+ * The matrix is created once, with the COO pattern containing
+ *
+ * - the matrix of every element of the grid owned by this rank (icy or not), as 4 blocks
+ *   of 64 values (`coo_chunk`): one for each pair of components,
+ *
+ * - if there is sliding, the matrix of the bottom face of every column of elements (one
+ *   block of 64 values),
+ *
+ * - the diagonal,
+ *
+ * each in the order libCEED uses for the matrix of an element (element_entry()).
+ *
+ * libCEED computes blocks for elements and faces that are in the operators now, one
+ * after another: all the elements, then faces using the Gaussian quadrature, then faces
+ * using the 100-point quadrature. Two element restrictions with one "node" and 64
+ * "components" per block move them to their places in the fixed pattern (on the device):
+ * a strided one ("gather": values computed by libCEED -> blocks) and one with one offset
+ * per block ("scatter", transposed: blocks -> the fixed pattern). Blocks of ice-free
+ * elements stay zero. The only things re-computed when the geometry changes are one
+ * offset per block and the diagonal.
+ *
+ * Why two restrictions: the layout of a vector of blocks (an "E-vector") is up to the
+ * backend. CPU backends store a block contiguously, which is the layout of the values
+ * libCEED computes, but CUDA backends order by component first. Layouts of the vectors
+ * on the other side of a restriction are defined by its strides or offsets.
+ *
+ * Prescribed nodes cannot be removed by dropping entries, as in setup_coo(): if some of
+ * them belong to elements, values computed by libCEED are multiplied by a vector that
+ * is zero in their rows and columns.
+ *
+ * Collective. Sets d->coo_size, d->coo_ceed_size and, if the matrix has to be created,
+ * d->coo_i and d->coo_j.
+ */
+PetscErrorCode setup_coo_fixed(BlatterApp *app, const ElementLists &lists) {
+  PetscFunctionBeginUser;
+
+  CeedData      *d       = app->ceed;
+  Ceed           ceed    = d->ceed;
+  const Problem &problem = *app->problem;
+
+  DMDALocalInfo info;
+  PetscCall(DMDAGetLocalInfo(app->da, &info));
+  info = grid_transpose(info);
+
+  // index of a node in a DMDA local vector (STORAGE_ORDER)
+  auto node = [&info](PetscInt i, PetscInt j, PetscInt k) {
+    return (CeedInt)(((j - info.gys) * info.gxm + (i - info.gxs)) * info.gzm + (k - info.gzs));
+  };
+
+  const PetscInt n_columns = info.xm * info.ym, n_elements = n_columns * (info.mz - 1),
+                 n_chunks = 4 * n_elements + (problem.sliding ? n_columns : 0),
+                 n_diag   = 2 * info.xm * info.ym * info.zm;
+  const PetscCount size = (PetscCount)coo_chunk * n_chunks + n_diag;
+
+  // libCEED uses 32-bit integers for offsets
+  PetscCheck(size < (PetscCount)PETSC_INT32_MAX, PETSC_COMM_SELF, PETSC_ERR_SUP,
+             "-fixed_matrix: too many elements owned by one rank (%" PetscInt_FMT ")", n_elements);
+
+  // where blocks computed by libCEED go
+  std::vector<CeedInt> offsets;
+  if (d->op_jacobian != nullptr) {
+    offsets.reserve(4 * lists.volume_id.size() + lists.basal_id.size() + lists.basal_margin_id.size());
+    for (CeedInt e : lists.volume_id) {
+      for (CeedInt c = 0; c < 4; ++c) {
+        offsets.push_back(coo_chunk * (4 * e + c));
+      }
+    }
+    if (problem.sliding) {
+      for (const std::vector<CeedInt> *ids : { &lists.basal_id, &lists.basal_margin_id }) {
+        for (CeedInt column : *ids) {
+          offsets.push_back(coo_chunk * (4 * (CeedInt)n_elements + column));
+        }
+      }
+    }
+  }
+  d->coo_ceed_size = (PetscCount)coo_chunk * offsets.size();
+  d->coo_size      = size;
+
+  const PetscScalar *mask;
+  PetscCall(VecGetArrayRead(d->mask_local, &mask));
+
+  // the fixed pattern, in local indices (-1: no such entry)
+  if (not d->pattern_kept) {
+    d->coo_i.assign(size, -1);
+    d->coo_j.assign(size, -1);
+
+    for (PetscInt j = info.ys; j < info.ys + info.ym; j++) {
+      for (PetscInt i = info.xs; i < info.xs + info.xm; i++) {
+        // skip if this column of elements does not exist (see create_element_lists())
+        if (i + 1 > info.gxs + info.gxm - 1 or j + 1 > info.gys + info.gym - 1) {
+          continue;
+        }
+        const PetscInt column = (j - info.ys) * info.xm + (i - info.xs);
+
+        for (PetscInt k = 0; k < info.mz - 1; k++) {
+          CeedInt nodes[8];
+          for (int c3 = 0, n = 0; c3 < 2; ++c3) {
+            for (int b = 0; b < 2; ++b) {
+              for (int a = 0; a < 2; ++a) {
+                nodes[n++] = node(i + a, j + b, k + c3);
+              }
+            }
+          }
+          const PetscCount start = (PetscCount)coo_chunk * 4 * (column * (info.mz - 1) + k);
+          for (int l = 0; l < 4 * coo_chunk; ++l) {
+            element_entry(nodes, 8, l, &d->coo_i[start + l], &d->coo_j[start + l]);
+          }
+        }
+
+        if (problem.sliding) {
+          CeedInt nodes[4];
+          for (int b = 0, n = 0; b < 2; ++b) {
+            for (int a = 0; a < 2; ++a) {
+              nodes[n++] = node(i + a, j + b, 0);
+            }
+          }
+          const PetscCount start = (PetscCount)coo_chunk * (4 * n_elements + column);
+          for (int l = 0; l < coo_chunk; ++l) {
+            element_entry(nodes, 4, l, &d->coo_i[start + l], &d->coo_j[start + l]);
+          }
+        }
+      }
+    }
+
+    // check that libCEED computes entries in the order assumed here
+    if (d->op_jacobian != nullptr) {
+      CeedSize n_entries = 0;
+      CeedInt *rows = nullptr, *cols = nullptr;
+      PetscCallCeed(ceed, CeedOperatorLinearAssembleSymbolic(d->op_jacobian, &n_entries, &rows, &cols));
+      PetscCheck((PetscCount)n_entries == d->coo_ceed_size, PETSC_COMM_SELF, PETSC_ERR_PLIB,
+                 "-fixed_matrix: expected %" PetscCount_FMT " entries, libCEED computes %" PetscCount_FMT,
+                 d->coo_ceed_size, (PetscCount)n_entries);
+      for (CeedSize k = 0; k < n_entries; ++k) {
+        PetscCount slot = (PetscCount)offsets[k / coo_chunk] + (PetscCount)(k % coo_chunk);
+        PetscCheck(rows[k] == d->coo_i[slot] and cols[k] == d->coo_j[slot], PETSC_COMM_SELF, PETSC_ERR_PLIB,
+                   "-fixed_matrix: libCEED computes entries of element matrices in an unexpected order");
+      }
+      free(rows);
+      free(cols);
+    }
+  }
+
+  // the diagonal: one entry per unknown owned by this rank, 1 at prescribed nodes
+  std::vector<CeedInt>    diag_offsets(n_diag);
+  std::vector<CeedScalar> diag(n_diag);
+  {
+    PetscInt n = 0;
+    for (PetscInt j = info.ys; j < info.ys + info.ym; j++) {
+      for (PetscInt i = info.xs; i < info.xs + info.xm; i++) {
+        for (PetscInt k = info.zs; k < info.zs + info.zm; k++) {
+          for (PetscInt c = 0; c < 2; ++c, ++n) {
+            PetscInt local  = 2 * node(i, j, k) + c;
+            diag_offsets[n] = (CeedInt)(coo_chunk * n_chunks + n);
+            diag[n]         = mask[local] == 0.0 ? 1.0 : 0.0;
+            if (not d->pattern_kept) {
+              d->coo_i[(PetscCount)coo_chunk * n_chunks + n] = local;
+              d->coo_j[(PetscCount)coo_chunk * n_chunks + n] = local;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (not d->pattern_kept) {
+    // negative indices are not changed
+    ISLocalToGlobalMapping ltog;
+    PetscCall(DMGetLocalToGlobalMapping(app->da, &ltog));
+    PetscCall(ISLocalToGlobalMappingApply(ltog, (PetscInt)size, d->coo_i.data(), d->coo_i.data()));
+    PetscCall(ISLocalToGlobalMappingApply(ltog, (PetscInt)size, d->coo_j.data(), d->coo_j.data()));
+  }
+
+  // CeedVector does not allow zero length
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, std::max((CeedSize)d->coo_ceed_size, (CeedSize)1), &d->coo_values));
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)size, &d->coo_full));
+
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)n_diag, &d->diag_values));
+  PetscCallCeed(ceed, CeedVectorSetArray(d->diag_values, CEED_MEM_HOST, CEED_COPY_VALUES, diag.data()));
+  PetscCallCeed(ceed, CeedElemRestrictionCreate(ceed, (CeedInt)n_diag, 1, 1, 1, (CeedSize)size, CEED_MEM_HOST,
+                                                CEED_COPY_VALUES, diag_offsets.data(), &d->diag_scatter));
+
+  if (not offsets.empty()) {
+    PetscCallCeed(ceed, CeedElemRestrictionCreate(ceed, (CeedInt)offsets.size(), 1, coo_chunk, 1, (CeedSize)size,
+                                                  CEED_MEM_HOST, CEED_COPY_VALUES, offsets.data(), &d->scatter));
+    // the value `c` of the block `b` is at `c + 64 b`
+    const CeedInt strides[3] = { 1, 1, coo_chunk };
+    PetscCallCeed(ceed, CeedElemRestrictionCreateStrided(ceed, (CeedInt)offsets.size(), 1, coo_chunk,
+                                                         (CeedSize)d->coo_ceed_size, strides, &d->gather));
+    PetscCallCeed(ceed, CeedElemRestrictionCreateVector(d->scatter, NULL, &d->coo_blocks));
+
+    // are there prescribed nodes in elements?
+    bool prescribed = false;
+    for (CeedInt n : lists.volume) {
+      if (mask[2 * n] == 0.0 or mask[2 * n + 1] == 0.0) {
+        prescribed = true;
+        break;
+      }
+    }
+
+    if (prescribed) {
+      std::vector<CeedScalar> factor(d->coo_ceed_size);
+      PetscCount              k = 0;
+      PetscInt                row, column;
+      for (size_t e = 0; e < lists.volume_id.size(); ++e) {
+        for (int l = 0; l < 4 * coo_chunk; ++l) {
+          element_entry(&lists.volume[8 * e], 8, l, &row, &column);
+          factor[k++] = mask[row] * mask[column];
+        }
+      }
+      if (problem.sliding) {
+        for (const std::vector<CeedInt> *faces : { &lists.basal, &lists.basal_margin }) {
+          for (size_t f = 0; f < faces->size() / 4; ++f) {
+            for (int l = 0; l < coo_chunk; ++l) {
+              element_entry(&(*faces)[4 * f], 4, l, &row, &column);
+              factor[k++] = mask[row] * mask[column];
+            }
+          }
+        }
+      }
+      PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)d->coo_ceed_size, &d->coo_factor));
+      PetscCallCeed(ceed, CeedVectorSetArray(d->coo_factor, CEED_MEM_HOST, CEED_COPY_VALUES, factor.data()));
+    }
+  }
+  PetscCall(VecRestoreArrayRead(d->mask_local, &mask));
+
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 Ceed saved_ceed = nullptr;
 
 /*! Add `n` bytes to a hash (FNV-1a). */
@@ -976,6 +1233,14 @@ PetscErrorCode check_pattern(BlatterApp *app, const ElementLists &lists) {
   PetscMPIInt same = (keep and kept_matrix.J != nullptr and kept_matrix.signature == hash) ? 1 : 0, all_same = 0;
   PetscCallMPI(MPI_Allreduce(&same, &all_same, 1, MPI_INT, MPI_LAND, app->comm));
   d->pattern_kept = all_same != 0;
+
+  // -fixed_matrix: the pattern does not depend on element lists
+  PetscBool fixed = PETSC_FALSE;
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-fixed_matrix", &fixed, NULL));
+  d->fixed = fixed == PETSC_TRUE;
+  if (d->fixed) {
+    d->pattern_kept = kept_matrix.J != nullptr;
+  }
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -1204,7 +1469,11 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
   PetscCallCeed(ceed, CeedVectorDestroy(&load));
   d->setup_time[CeedData::SETUP_LOADS] = elapsed(&t);
 
-  PetscCall(setup_coo(app));
+  if (d->fixed) {
+    PetscCall(setup_coo_fixed(app, lists));
+  } else {
+    PetscCall(setup_coo(app));
+  }
   d->setup_time[CeedData::SETUP_COO] = elapsed(&t);
 
   PetscFunctionReturn(PETSC_SUCCESS);
@@ -1254,7 +1523,8 @@ PetscErrorCode ceed_report_setup_times(BlatterApp *app) {
                         t[CeedData::SETUP_VOLUME], t[CeedData::SETUP_BASAL], t[CeedData::SETUP_LOADS],
                         t[CeedData::SETUP_COO]));
   if (app->ceed->pattern_kept) {
-    PetscCall(PetscPrintf(app->comm, "  (the sparsity pattern did not change: kept the matrix)\n"));
+    PetscCall(PetscPrintf(app->comm, app->ceed->fixed ? "  (the matrix has the pattern of the whole grid: kept it)\n" :
+                                                       "  (the sparsity pattern did not change: kept the matrix)\n"));
   }
   PetscFunctionReturn(PETSC_SUCCESS);
 }
@@ -1275,6 +1545,13 @@ PetscErrorCode ceed_destroy(BlatterApp *app, bool keep_ceed) {
 
   CeedVectorDestroy(&d->coo_values);
   CeedVectorDestroy(&d->coo_ones);
+  CeedVectorDestroy(&d->coo_full);
+  CeedVectorDestroy(&d->diag_values);
+  CeedVectorDestroy(&d->coo_factor);
+  CeedVectorDestroy(&d->coo_blocks);
+  CeedElemRestrictionDestroy(&d->gather);
+  CeedElemRestrictionDestroy(&d->scatter);
+  CeedElemRestrictionDestroy(&d->diag_scatter);
   CeedVectorDestroy(&d->x);
   CeedVectorDestroy(&d->y);
   CeedVectorDestroy(&d->state);

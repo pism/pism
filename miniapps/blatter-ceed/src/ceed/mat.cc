@@ -95,7 +95,7 @@ PetscErrorCode ceed_create_matrices(BlatterApp *app, PetscBool matrix_free, Mat 
 
     PetscBool keep = PETSC_FALSE;
     PetscCall(PetscOptionsGetBool(NULL, NULL, "-keep_matrix", &keep, NULL));
-    if (keep) {
+    if (keep or d->fixed) {
       PetscCall(MatDestroy(&kept_matrix.J));
       kept_matrix.J = *J;
       PetscCall(PetscObjectReference((PetscObject)*J));
@@ -122,6 +122,14 @@ PetscErrorCode ceed_create_matrices(BlatterApp *app, PetscBool matrix_free, Mat 
   } else {
     PetscCall(PetscObjectReference((PetscObject)*J));
     *A = *J;
+  }
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode ceed_skip_host_sync(BlatterApp *app, Mat J) {
+  PetscFunctionBeginUser;
+  if (app->ceed != nullptr) {
+    PetscCall(PetscObjectGetId((PetscObject)J, &app->ceed->synced_matrix));
   }
   PetscFunctionReturn(PETSC_SUCCESS);
 }
@@ -187,17 +195,37 @@ PetscErrorCode ceed_jacobian(SNES snes, Vec X, Mat A, Mat J, void *ctx) {
     // sets all values (including the "tail" corresponding to prescribed nodes) to zero,
     // then computes entries of element matrices
     PetscCallCeed(ceed, CeedOperatorLinearAssemble(d->op_jacobian, d->coo_values));
-    // set the diagonal at prescribed nodes
-    PetscCallCeed(ceed, CeedVectorAXPY(d->coo_values, 1.0, d->coo_ones));
-  } else {
+    if (not d->fixed) {
+      // set the diagonal at prescribed nodes
+      PetscCallCeed(ceed, CeedVectorAXPY(d->coo_values, 1.0, d->coo_ones));
+    }
+  } else if (not d->fixed) {
     PetscCallCeed(ceed, CeedVectorCopy(d->coo_ones, d->coo_values));
   }
 
+  // -fixed_matrix: move values to their places in the pattern of the whole grid (see
+  // setup_coo_fixed())
+  if (d->fixed) {
+    PetscCallCeed(ceed, CeedVectorSetValue(d->coo_full, 0.0));
+    if (d->scatter != nullptr) {
+      if (d->coo_factor != nullptr) {
+        PetscCallCeed(ceed, CeedVectorPointwiseMult(d->coo_values, d->coo_values, d->coo_factor));
+      }
+      PetscCallCeed(ceed, CeedElemRestrictionApply(d->gather, CEED_NOTRANSPOSE, d->coo_values, d->coo_blocks,
+                                                   CEED_REQUEST_IMMEDIATE));
+      PetscCallCeed(ceed, CeedElemRestrictionApply(d->scatter, CEED_TRANSPOSE, d->coo_blocks, d->coo_full,
+                                                   CEED_REQUEST_IMMEDIATE));
+    }
+    PetscCallCeed(ceed, CeedElemRestrictionApply(d->diag_scatter, CEED_TRANSPOSE, d->diag_values, d->coo_full,
+                                                 CEED_REQUEST_IMMEDIATE));
+  }
+
   {
+    CeedVector        source = d->fixed ? d->coo_full : d->coo_values;
     const CeedScalar *values;
-    PetscCallCeed(ceed, CeedVectorGetArrayRead(d->coo_values, mem_type, &values));
+    PetscCallCeed(ceed, CeedVectorGetArrayRead(source, mem_type, &values));
     PetscCall(MatSetValuesCOO(J, values, INSERT_VALUES));
-    PetscCallCeed(ceed, CeedVectorRestoreArrayRead(d->coo_values, &values));
+    PetscCallCeed(ceed, CeedVectorRestoreArrayRead(source, &values));
   }
 
   // MatSetValuesCOO() of GPU matrix types updates values on the device only. With a

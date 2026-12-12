@@ -151,6 +151,14 @@ foreach(law plastic pseudo_plastic regularized_coulomb)
   endforeach()
 endforeach()
 
+# -fixed_matrix: a Jacobian matrix with the sparsity pattern of the whole grid, filled by
+# scattering blocks computed by libCEED
+foreach(case ${short_list})
+  foreach(backend ${BLATTER_CEED_BACKENDS})
+    verify(fixed-matrix:${case}:${backend} 2 ${case} -ceed ${backend} -fixed_matrix)
+  endforeach()
+endforeach()
+
 ### Solutions versus PISM
 
 foreach(case ${cases})
@@ -195,6 +203,23 @@ foreach(case ${short_list_lu})
   run(solve ${case}:ceed:matrix-free 2 ${case} --
     -assembly ceed -ceed ${default_backend} -jacobian_mf
     -bp_ksp_type gmres -bp_ksp_rtol 1e-10 -bp_pc_type redundant)
+endforeach()
+
+# Time steps (the setup and the solve are repeated; the last solution is compared to PISM's)
+# with a matrix and a solver that are kept from one step to the next
+foreach(case ${short_list_lu})
+  run(solve ${case}:ceed:fixed-matrix 2 ${case} --
+    -assembly ceed -ceed ${default_backend} -time_steps 2 -fixed_matrix -keep_solver ${redundant})
+  run(solve ${case}:ceed:keep-matrix 2 ${case} --
+    -assembly ceed -ceed ${default_backend} -time_steps 2 -keep_matrix -keep_solver ${redundant})
+endforeach()
+# the same with multigrid: the preconditioner of the second step re-uses Galerkin products
+foreach(case ismip-hom-d-010 marine-41)
+  mg_options(${case} solver)
+  foreach(matrix fixed keep)
+    run(solve ${case}:ceed:${matrix}-matrix:mg 2 ${case} --
+      -assembly ceed -ceed ${default_backend} -time_steps 2 -${matrix}_matrix -keep_solver ${solver})
+  endforeach()
 endforeach()
 
 # Picard iteration: linear convergence, so it needs many iterations. Uses full steps: with

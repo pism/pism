@@ -38,6 +38,9 @@ static const char help[] =
     "                      solver) and the solve N times and report where the time goes\n"
     "  -keep_matrix        with -time_steps: keep the Jacobian matrix if its sparsity pattern\n"
     "                      (lists of elements and faces, prescribed nodes) did not change\n"
+    "  -fixed_matrix       create the Jacobian matrix once, with the sparsity pattern of the\n"
+    "                      whole grid (ice-free elements included)\n"
+    "  -keep_solver        with -time_steps: keep the solver (SNES, KSP, PC), as PISM does\n"
     "  -fix_level_block_sizes <b>  set block sizes of coarse-level operators of PCMG (default:\n"
     "                      true; works around a PETSc issue with GPU matrices)\n"
     "  -o <file>           save the solution (PETSc binary Vec, natural ordering)\n"
@@ -508,6 +511,8 @@ static PetscErrorCode run(PetscBool *success) {
   PetscCall(PetscOptionsGetReal(NULL, NULL, "-verify_tolerance", &verify_tolerance, NULL));
   PetscCall(PetscOptionsGetInt(NULL, NULL, "-benchmark", &benchmark, NULL));
   PetscCall(PetscOptionsGetInt(NULL, NULL, "-time_steps", &time_steps, NULL));
+  PetscBool keep_solver = PETSC_FALSE;
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-keep_solver", &keep_solver, NULL));
 
   if (verify_only) {
     verify = PETSC_TRUE;
@@ -543,6 +548,11 @@ static PetscErrorCode run(PetscBool *success) {
   // change and each solve starts from zero velocity, so all the steps do the same work;
   // the first one also pays one-time costs (initialization of a GPU, compilation of
   // kernels if the backend caches them).
+  // -keep_solver: these survive a time step
+  Vec  X    = NULL;
+  SNES snes = NULL;
+  Mat  A = NULL, J = NULL;
+
   for (PetscInt step = 0; step < time_steps; ++step) {
   // wall clock time: start, after the libCEED setup, after creating matrices and the
   // solver, after the first residual, after the first Jacobian, after the solve;
@@ -566,45 +576,75 @@ static PetscErrorCode run(PetscBool *success) {
   }
 
   if (not verify_only) {
-    Vec  X;
-    SNES snes;
-    Mat  A = NULL, J = NULL;
-
-    PetscCall(DMCreateGlobalVector(app.da, &X));
+    if (X == NULL) {
+      PetscCall(DMCreateGlobalVector(app.da, &X));
+    }
     PetscCall(VecSet(X, 0.0));
 
-    PetscCall(SNESCreate(app.comm, &snes));
-    PetscCall(SNESSetOptionsPrefix(snes, prefix));
-    PetscCall(SNESSetDM(snes, app.da));
-
+    Mat A_new = NULL, J_new = NULL;
     if (use_ceed) {
       PetscLogDouble t0, t1;
       PetscCall(PetscTime(&t0));
-      PetscCall(ceed_create_matrices(&app, matrix_free, &A, &J));
+      PetscCall(ceed_create_matrices(&app, matrix_free, &A_new, &J_new));
       PetscCall(PetscTime(&t1));
       t_matrix = t1 - t0;
-      PetscCall(SNESSetFunction(snes, NULL, ceed_function, &app));
-      PetscCall(SNESSetJacobian(snes, A, J, ceed_jacobian, &app));
-
-      // libCEED operators exist on the finest grid only: coarse grid operators of the
-      // multigrid preconditioner have to be Galerkin products
-      char      pc_type[64] = "";
-      PetscBool set         = PETSC_FALSE;
-      PetscCall(PetscOptionsGetString(NULL, prefix, "-pc_type", pc_type, sizeof(pc_type), NULL));
-      PetscCall(PetscOptionsHasName(NULL, prefix, "-pc_mg_galerkin", &set));
-      if (strcmp(pc_type, "mg") == 0 and not set) {
-        PetscCall(PetscOptionsSetValue(NULL, "-bp_pc_mg_galerkin", "both"));
-      }
-    } else {
-      PetscCall(DMDASNESSetFunctionLocal(app.da, INSERT_VALUES, (DMDASNESFunctionFn *)native_function, &app));
-      PetscCall(DMDASNESSetJacobianLocal(app.da, (DMDASNESJacobianFn *)native_jacobian, &app));
     }
 
-    PetscCall(SNESSetFromOptions(snes));
-    {
+    // -keep_solver: the solver of the previous step is kept if its matrix was kept, too.
+    // Its preconditioner is set up already.
+    //
+    // A solver cannot be kept if the matrix is a different object: PCMG keeps using
+    // the matrix it has on its finest level (for smoothing and for Galerkin coarse
+    // operators) if it is not the one given to the solver. Nothing fails: the
+    // preconditioner is frozen and iteration counts go up.
+    const bool solver_kept = snes != NULL and (not use_ceed or J_new == J);
+
+    if (snes != NULL and not solver_kept) {
+      PetscCall(SNESDestroy(&snes));
+      PetscCall(MatDestroy(&A));
+      PetscCall(MatDestroy(&J));
+    }
+
+    if (solver_kept) {
+      // a matrix-free operator refers to `app`, so the one we have remains valid
+      PetscCall(MatDestroy(&A_new));
+      PetscCall(MatDestroy(&J_new));
+    } else {
+      PetscCall(SNESCreate(app.comm, &snes));
+      PetscCall(SNESSetOptionsPrefix(snes, prefix));
+      PetscCall(SNESSetDM(snes, app.da));
+
+      if (use_ceed) {
+        A = A_new;
+        J = J_new;
+        PetscCall(SNESSetFunction(snes, NULL, ceed_function, &app));
+        PetscCall(SNESSetJacobian(snes, A, J, ceed_jacobian, &app));
+
+        // libCEED operators exist on the finest grid only: coarse grid operators of the
+        // multigrid preconditioner have to be Galerkin products
+        char      pc_type[64] = "";
+        PetscBool set         = PETSC_FALSE;
+        PetscCall(PetscOptionsGetString(NULL, prefix, "-pc_type", pc_type, sizeof(pc_type), NULL));
+        PetscCall(PetscOptionsHasName(NULL, prefix, "-pc_mg_galerkin", &set));
+        if (strcmp(pc_type, "mg") == 0 and not set) {
+          PetscCall(PetscOptionsSetValue(NULL, "-bp_pc_mg_galerkin", "both"));
+        }
+      } else {
+        PetscCall(DMDASNESSetFunctionLocal(app.da, INSERT_VALUES, (DMDASNESFunctionFn *)native_function, &app));
+        PetscCall(DMDASNESSetJacobianLocal(app.da, (DMDASNESJacobianFn *)native_jacobian, &app));
+      }
+
       KSP ksp;
+      PetscCall(SNESSetFromOptions(snes));
       PetscCall(SNESGetKSP(snes, &ksp));
       PetscCall(KSPSetPreSolve(ksp, fix_level_block_sizes, NULL));
+    }
+
+    // A preconditioner that is set up already re-uses its Galerkin products
+    // (MAT_REUSE_MATRIX), which do not need the copy of the Jacobian on the host: see
+    // ceed_jacobian().
+    if (use_ceed and solver_kept) {
+      PetscCall(ceed_skip_host_sync(&app, J));
     }
 
     PetscCall(PetscTime(&t[2]));
@@ -655,7 +695,7 @@ static PetscErrorCode run(PetscBool *success) {
 
         // The matrix was assembled already, but the solver has not used it yet: see
         // ceed_jacobian().
-        if (use_ceed) {
+        if (use_ceed and not solver_kept) {
           PetscCall(ceed_sync_next_assembly(&app));
         }
       }
@@ -701,10 +741,12 @@ static PetscErrorCode run(PetscBool *success) {
                             (double)(t[5] - t_solve)));
     }
 
-    PetscCall(SNESDestroy(&snes));
-    PetscCall(MatDestroy(&A));
-    PetscCall(MatDestroy(&J));
-    PetscCall(VecDestroy(&X));
+    if (not keep_solver or step + 1 == time_steps) {
+      PetscCall(SNESDestroy(&snes));
+      PetscCall(MatDestroy(&A));
+      PetscCall(MatDestroy(&J));
+      PetscCall(VecDestroy(&X));
+    }
   }
 
   if (app.ceed != nullptr) {

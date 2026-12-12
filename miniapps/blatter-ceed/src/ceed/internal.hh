@@ -104,6 +104,21 @@ struct CeedData {
   bool pattern_kept = false;
   //! values; `coo_ones` is zero except for ones on the diagonal at prescribed nodes
   CeedVector coo_values = nullptr, coo_ones = nullptr;
+
+  /*! @name -fixed_matrix: a matrix with the pattern of the whole grid (see setup_coo_fixed()) */
+  ///@{
+  bool fixed = false;
+  //! values in the layout of the fixed pattern
+  CeedVector coo_full = nullptr;
+  //! the diagonal: 1 at prescribed nodes, 0 elsewhere
+  CeedVector diag_values = nullptr;
+  //! zeros in rows and columns of prescribed nodes that belong to elements (if there are any)
+  CeedVector coo_factor = nullptr;
+  //! from values computed by libCEED (`gather`, then `scatter`) and from the diagonal
+  //! (`diag_scatter`) to the fixed pattern; `coo_blocks` is the vector in between
+  CeedElemRestriction gather = nullptr, scatter = nullptr, diag_scatter = nullptr;
+  CeedVector          coo_blocks = nullptr;
+  ///@}
   ///@}
 };
 

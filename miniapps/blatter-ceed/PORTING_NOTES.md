@@ -537,14 +537,97 @@ setup and, if they agree, keeps the matrix and skips
   the first one keeps the matrix. In a model run a change of the ice-covered area or a
   face moving between the lists for the two quadratures (grounding line, calving front)
   changes the pattern as defined here, although most of the matrix stays the same.
-- A port should therefore go one step further: create the matrix once for all elements
-  of the grid (as PISM does now, using the stencil of the DMDA) and scatter the values
-  libCEED computes for the current elements into that list of entries (a map with one
-  offset per element, computed on the host; entries of ice-free elements are zero). Then
-  the matrix survives all changes of the geometry. Not done here.
-- The solver (SNES, KSP, PCMG) is still re-created every step in this test. PISM keeps
-  it, and with the matrix kept the products for Galerkin coarse operators can then
-  re-use their symbolic parts, too.
+**A matrix that does not depend on the geometry.** `-fixed_matrix` creates the matrix
+once, with the COO pattern of *all* the elements of the grid (and of all the bottom
+faces, and the diagonal), as PISM does now using the stencil of the DMDA. libCEED still
+computes blocks for the current elements only; two element restrictions with one "node"
+and 64 "components" per block move them to their places in the fixed list of entries, on
+the device (`setup_coo_fixed()`). What is re-computed when the geometry changes is one
+offset per block and the diagonal. Details:
+
+- Two restrictions (a strided one, then the transpose of one with offsets) and not one,
+  because the layout of the vector between them is up to the backend: a block is
+  contiguous with CPU backends and spread out (ordered by component) with CUDA backends.
+
+- libCEED computes the matrix of an element as a contiguous block, ordered by the
+  component of the solution, the component of the residual, the row node, the column
+  node; sub-operators of a composite operator follow one another. This is not
+  documented, so the code checks it against `CeedOperatorLinearAssembleSymbolic()` when
+  it creates the matrix.
+- Prescribed nodes cannot be removed by dropping entries any more. If elements contain
+  such nodes (the verification tests; not ISMIP-HOM or the marine case), values are
+  multiplied by a vector of zeros and ones first.
+- libCEED's offsets are 32-bit integers: 64 values per block limit one rank to about 8
+  million elements. (The values libCEED assembles are indexed the same way, so this
+  limit is not new.)
+- Jacobians agree with the native ones to round-off in all the test cases
+  (`verify.fixed-matrix.*`).
+
+**Keeping the solver.** `-keep_solver` keeps the SNES (and its KSP and PC) from one step
+to the next, as PISM does. Then the preconditioner re-uses the symbolic parts of the
+Galerkin products, and the copy of the Jacobian to the host (item 16 of section 5) is
+not needed after the first step.
+
+- **A kept solver must not be given a different matrix object.** PCMG keeps using the
+  matrix it has on its finest level, for smoothing and for Galerkin coarse operators, if
+  that is not the matrix of the solver ("If user did not provide fine grid operators OR
+  operator was not updated since last global KSPSetOperators()" in `PCSetUp_MG()`).
+  Nothing fails: the preconditioner is frozen at the last Jacobian of the previous
+  step. In the marine test the first linear solve of the next step took 27 iterations
+  instead of 4, 98 instead of 36 in the whole solve. So a port that re-creates the
+  matrix when the pattern changes has to re-create (or reset) the solver, too; here
+  `-keep_solver` keeps the solver only while the matrix is kept.
+
+On one CPU core, 100 x 100 x 10 nodes, time per step (the third step; iteration counts
+are the same in all cases):
+
+| | ISMIP-HOM C | marine |
+|---|---|---|
+| matrix re-created | 9.95 s | 4.95 s |
+| `-keep_matrix` | 8.78 s | 4.26 s |
+| `-keep_matrix -keep_solver` | 8.70 s | 4.23 s |
+| `-fixed_matrix` | 9.11 s | 5.15 s |
+| `-fixed_matrix -keep_solver` | 8.96 s | 5.04 s |
+
+- The fixed matrix has a price: it stores zeros for ice-free elements (a third of the
+  grid in the marine case), and the solver (matrix products for coarse operators, GAMG,
+  smoothers) works on them: the solve takes 4.5 s instead of 3.7 s. This is what PISM's
+  matrix looks like now. With no ice-free elements (ISMIP-HOM C) the scatter costs 0.02 s
+  per Jacobian.
+- Keeping the solver saves about 0.1 s per step on a CPU.
+
+On the GPU (one rank, 200 x 200 x 10 nodes, the third step; marine with
+`-bp_mg_coarse_pc_gamg_agg_nsmooths 0`):
+
+| | ISMIP-HOM C | marine |
+|---|---|---|
+| matrix re-created | 12.97 s | 8.68 s |
+| `-keep_matrix` | 5.34 s | 3.56 s |
+| `-keep_matrix -keep_solver` | 4.11 s | 2.61 s |
+| `-fixed_matrix` | 5.09 s | 3.95 s |
+| `-fixed_matrix -keep_solver` | 3.89 s | 2.79 s |
+
+Iteration counts are the same in all rows (SNES 11, KSP 81 and SNES 8, KSP 14).
+
+- Keeping the solver is worth much more on the GPU: the solve takes 3.1 s instead of
+  4.2 s (ISMIP-HOM C) and 1.3 s instead of 2.2 s (marine), because the symbolic parts of
+  the Galerkin products are not repeated. Together with a kept matrix a step is 3.1 to
+  3.3 times cheaper than it was.
+- The fixed matrix costs nothing if there are no ice-free elements (ISMIP-HOM C: it is
+  even slightly faster, 0.18 s instead of 0.26 s for a Jacobian and less setup, which I
+  did not look into). In the marine case its explicit zeros make the solve slower, as on
+  a CPU: 1.69 s instead of 1.31 s with a kept solver. It is still 3.1 times cheaper than
+  re-creating the matrix, and it does not depend on the geometry staying the same.
+- What is left of a step that is not the solve: 0.4 s (ISMIP-HOM C) and 0.8 s (marine)
+  of libCEED setup (operators and quadrature data are still re-created) and about 0.2 s
+  for the first Jacobian.
+- The first version of `-fixed_matrix` scattered blocks using one restriction and
+  produced a wrong matrix with CUDA backends (see the layout of element vectors above):
+  the solve did not converge. Jacobians were compared to the native ones on CPU backends
+  only before that. With the fix they agree to round-off (2e-15 to 5e-15) on the GPU,
+  too: checked with `/gpu/cuda/gen` for ISMIP-HOM C, the marine case and XZ (which has
+  prescribed nodes in elements). `verify.fixed-matrix.*` tests cover this, and
+  `/gpu/cuda/ref`, when the suite runs on a GPU.
 
 - The marine case does not run on one rank on the GPU with this solver setup:
   `PCSetUp_GAMG()` on the coarsest level fails with `cudaErrorIllegalAddress` in

@@ -182,6 +182,7 @@ NP=8 scripts/bench.sh build-gpu/blatter
 scripts/solve-bench.sh build-gpu/blatter 200                               # GPU, 1 rank
 TARGET=cpu NP=8 scripts/solve-bench.sh build-gpu/blatter 200               # 8 cores
 SETUP=ismip-hom CONFIGS="cheb2 cheb4" scripts/solve-bench.sh build-gpu/blatter 200
+scripts/cpu-gpu-compare.sh build-gpu/blatter 200   # PISM's assembly and libCEED on 8 cores, libCEED on the GPU: a table
 ```
 
 `solve-bench.sh` knows two solver setups (`SETUP=production`, the one of real-geometry
@@ -234,6 +235,8 @@ Options (see also `./build/blatter -help`):
 | `-picard` | Picard linearization instead of Newton's method |
 | `-time_steps N` | emulate N time steps: repeat the setup (libCEED objects, matrix, solver) and the solve, and report the time spent in each part (see `STEPS` in `scripts/solve-bench.sh`) |
 | `-keep_matrix` | with `-time_steps`: keep the Jacobian matrix (and skip the computation of its sparsity pattern) if the lists of elements and faces and the set of prescribed nodes did not change |
+| `-fixed_matrix` | create the Jacobian matrix once, with the sparsity pattern of the whole grid (ice-free elements included), and scatter the blocks libCEED computes into it: the matrix does not depend on the geometry |
+| `-keep_solver` | with `-time_steps`: keep the solver (SNES, KSP, PC) from one step to the next, as PISM does (only while the matrix is kept: see `PORTING_NOTES.md`, section 6.4) |
 | `-verify`, `-verify_only` | compare operators of the two paths at a random state |
 | `-o file` | save the solution (PETSc binary, natural ordering, shape `(My, Mx, Mz, 2)`) |
 | `-bp_...` | solver options with the same prefix as in PISM, e.g. `-bp_pc_type mg -bp_pc_mg_levels 2` |
@@ -267,6 +270,7 @@ scripts/
   gpu-build.sh              PETSc + libCEED + mini-app on a CUDA machine
   bench.sh                  time residual and Jacobian evaluations (native, libCEED on CPU and GPU)
   solve-bench.sh            complete solves with two solver setups and GPU-capable smoothers: iterations and timings
+  cpu-gpu-compare.sh        time steps with PISM's assembly and libCEED on CPU cores and with libCEED on a GPU: a table
 tests/
   CMakeLists.txt            the test matrix
   run_test.py               test driver

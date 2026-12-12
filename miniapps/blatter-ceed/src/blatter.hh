@@ -270,6 +270,8 @@ PetscErrorCode ceed_destroy(BlatterApp *app, bool keep_ceed = false);
 PetscErrorCode ceed_report_setup_times(BlatterApp *app);
 /*! Copy values of the Jacobian to the host after its next assembly (see ceed_jacobian()). */
 PetscErrorCode ceed_sync_next_assembly(BlatterApp *app);
+/*! Do not copy values of `J` to the host after its next assembly (see ceed_jacobian()). */
+PetscErrorCode ceed_skip_host_sync(BlatterApp *app, Mat J);
 PetscErrorCode ceed_function(SNES snes, Vec X, Vec F, void *ctx);
 PetscErrorCode ceed_jacobian(SNES snes, Vec X, Mat A, Mat J, void *ctx);
 PetscErrorCode ceed_create_matrices(BlatterApp *app, PetscBool matrix_free, Mat *A, Mat *J);
