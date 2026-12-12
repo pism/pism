@@ -174,10 +174,10 @@ PetscErrorCode ceed_jacobian(SNES snes, Vec X, Mat A, Mat J, void *ctx) {
   }
 
   // MatSetValuesCOO() of GPU matrix types updates values on the device only. With a
-  // sequential matrix (PETSc 3.26.2, seqaijcusparse) something in the setup of PCMG with
-  // Galerkin coarse operators then uses the host copy without updating it: the solver
-  // still converges, but needs several times more iterations. Asking for read access to
-  // the host arrays copies values back, so that the host and device copies agree.
+  // sequential matrix (PETSc 3.26.2, seqaijcusparse) the first MatPtAP() then returns a
+  // zero matrix, as if it used the host copy (see upstream/petsc-2-ptap-after-coo.md), so
+  // the first Galerkin coarse operators of PCMG are zero. Asking for read access to the
+  // host arrays copies values back, so that the host and device copies agree.
   //
   // This is the default for sequential GPU matrices; -coo_sync_host overrides it.
   {

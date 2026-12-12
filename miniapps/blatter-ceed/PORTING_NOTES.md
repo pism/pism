@@ -220,30 +220,36 @@ the innermost loop of the corresponding PISM method. What changed relative to PI
     assembled matrix after an application to a vector of size 3e-6. `/gpu/cuda/gen` and
     CPU backends are not affected. Workaround in `ceed_jacobian()`: if the operator was
     applied since the last assembly, apply it to a zero vector first.
-16. **PETSc 3.26.2, `seqaijcusparse`: the host copy of a matrix is stale after
-    `MatSetValuesCOO()`** (to report upstream). Values are set on the device. On one
-    rank, PCMG with Galerkin coarse operators then converges several times slower (119
-    instead of 20 KSP iterations in one test; no convergence with tighter tolerances),
-    with SOR and with Chebyshev/Jacobi smoothing. What uses stale values is the diagonal
-    of the matrix (PCJacobi; presumably the inverse diagonal in SOR): with Chebyshev
-    smoothing and no preconditioner on multigrid levels (`-bp_mg_levels_pc_type none`)
-    a solve takes 97 KSP iterations with the workaround below and 94 without it, while
-    with Jacobi it does not converge without it. (Why 97 and 94 differ is not known.)
-    The PETSc routine was not looked at. Matrices filled by `MatSetValues()` (the native
-    path) and `mpiaijcusparse` matrices are not affected. Workaround in
-    `ceed_jacobian()`: request read access to host arrays after `MatSetValuesCOO()`
-    (default for sequential GPU matrices; `-coo_sync_host`).
-17. **PETSc 3.26.2, `seqaijcusparse`: Galerkin products computed on the GPU lose the
-    block size** (to report upstream). PCMG's coarse operators `P^T A P` have block size
-    1 instead of 2. GAMG on the coarsest level then treats u and v as unrelated unknowns
-    and builds a hierarchy with half the rows and one near-null-space vector instead of
-    two: 179 instead of 43 KSP iterations in ISMIP-HOM C on a 100 x 100 x 10 grid, 906
-    instead of 77 on 200 x 200 x 10. Removing the block size on a CPU reproduces these
-    numbers exactly. Nothing fails, so tests comparing the two assembly paths cannot see
-    this; the `iterations.*` tests were added to catch it. Workaround: a KSP pre-solve
+16. **PETSc 3.26.2, `seqaijcusparse`: the first `MatPtAP()` returns a zero matrix if the
+    matrix was filled using `MatSetValuesCOO()`** (to report upstream; possibly PETSc
+    issue #2018). PCMG computes Galerkin coarse operators using `MatPtAP()`. The first
+    product (`MAT_INITIAL_MATRIX`) behaves as if it used the host copy of the matrix,
+    which `MatSetValuesCOO()` does not update; it makes no difference whether the values
+    passed to it are in host or in device memory. Later products (`MAT_REUSE_MATRIX`)
+    are right, and so is the matrix itself. So the first multigrid preconditioner of a
+    solve has zero coarse operators: in the mini-app, on one rank, the first linear
+    solve took many more iterations (119 instead of 20 KSP iterations in one test) or
+    did not converge, with SOR and with Chebyshev/Jacobi smoothing. Matrices filled by
+    `MatSetValues()` (the native path) and `mpiaijcusparse` matrices were not affected.
+    Workaround in `ceed_jacobian()`: request read access to host arrays after
+    `MatSetValuesCOO()`, which copies values from the GPU (default for sequential GPU
+    matrices; `-coo_sync_host`). A standalone reproducer is in `upstream/`. (An earlier
+    version of these notes blamed the diagonal used by Jacobi and SOR. That was a guess
+    and it was wrong.)
+17. **PETSc 3.26.2, `seqaijcusparse`: the interpolation matrix of a DMDA with more than
+    one degree of freedom loses its block size, and Galerkin coarse operators with it**
+    (to report upstream). On CPUs the interpolation is a MAIJ matrix with block size 2.
+    With GPU matrices `MatCreateMAIJ()` converts it to `seqaijcusparse` using
+    `MatConvert_SeqMAIJ_SeqAIJ()`, which does not set block sizes (the parallel version
+    does), so `P` and `P^T A P` have block size 1. GAMG on the coarsest level then
+    treats u and v as unrelated unknowns and builds a hierarchy with half the rows: 179
+    instead of 43 KSP iterations in ISMIP-HOM C on a 100 x 100 x 10 grid, 906 instead of
+    77 on 200 x 200 x 10. Removing the block size on a CPU reproduces these numbers
+    exactly. Nothing fails, so tests comparing the two assembly paths cannot see this;
+    the `iterations.*` tests were added to catch it. Workaround: a KSP pre-solve
     callback (`fix_level_block_sizes()` in `main.cc`) that sets block sizes of coarse
     operators and rebuilds the coarse solver once. PISM itself would need the same on a
-    GPU.
+    GPU. A standalone reproducer is in `upstream/`.
 18. **Smaller things.** The options are `-bp_dm_vec_type cuda -bp_dm_mat_type
     aijcusparse` (the DM has the prefix `bp_`). PETSc refuses to run with an MPI
     library that is not GPU-aware unless `-use_gpu_aware_mpi 0` is set. Linking with
@@ -374,9 +380,9 @@ CPU) or Chebyshev/Jacobi (runs on the GPU).
 - Where the 4.9 s go: 11 Jacobian assemblies 1.4 s, 12 preconditioner setups 2.0 s (of
   which GAMG 0.8 s), linear solves 1.4 s, 18 residual evaluations 0.08 s.
 - What still moves between the GPU and the CPU: 3.6 GB of Jacobian values copied to the
-  host (the workaround of item 16) and 2.2 GB during preconditioner setup. The copy is
-  needed with this smoother, too: with `-coo_sync_host 0` the first linear solve does
-  not converge in 10000 iterations.
+  host (the workaround of item 16) and 2.2 GB during preconditioner setup. Without the
+  copy (`-coo_sync_host 0`) the first linear solve does not converge in 10000
+  iterations.
 - The remaining 9 s of the run are one-time costs: initialization of CUDA, setup of
   libCEED operators, just-in-time compilation, `MatSetPreallocationCOO()`.
 - SOR with matrices on the GPU makes no sense: 20 of 24 s are spent in `MatSOR` on one

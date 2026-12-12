@@ -152,10 +152,11 @@ static PetscErrorCode rebuild_coarse_solver(PC pc) {
  * Make sure that coarse-level operators of the multigrid preconditioner have the block
  * size of the fine-level one (2: u and v).
  *
- * PCMG computes Galerkin coarse operators as products P^T A P. With PETSc 3.26.2 products
- * of `seqaijcusparse` matrices computed on a GPU do not inherit the block size. Algebraic
- * multigrid (GAMG) on the coarsest level then treats u and v as unrelated unknowns and
- * builds a much weaker preconditioner (4 to 12 times more iterations in ISMIP-HOM C).
+ * PCMG computes Galerkin coarse operators as products P^T A P. With PETSc 3.26.2 and
+ * `seqaijcusparse` matrices the interpolation P (converted from MAIJ) has block size 1,
+ * and so do the products. Algebraic multigrid (GAMG) on the coarsest level then treats u
+ * and v as unrelated unknowns and builds a much weaker preconditioner (4 to 12 times more
+ * iterations in ISMIP-HOM C).
  *
  * This is a KSP "pre-solve" callback. It sets up the preconditioner, corrects block
  * sizes and, if the coarsest operator was changed, rebuilds its preconditioner. Coarse
