@@ -227,6 +227,9 @@ struct BlatterApp {
 
   //! libCEED objects (null if the native assembly is used)
   CeedData *ceed = nullptr;
+
+  //! set by -verify_coarse (see ceed_jacobian())
+  bool coarse_check_failed = false;
 };
 
 /* grid.cc */

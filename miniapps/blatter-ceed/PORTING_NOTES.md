@@ -816,9 +816,69 @@ Chebyshev/Jacobi (4 iterations), `-fixed_matrix -keep_solver`; peak of `nvidia-s
   and the element matrices as well: roughly 12 KB per element, not tested.
 - Several GPUs: each rank has to use the same GPU in libCEED and PETSc. PETSc uses the
   rank modulo the number of GPUs; the mini-app now appends `:device_id=` to the libCEED
-  resource accordingly (`ceed_setup()`), unless the resource has one. Not tested yet.
+  resource accordingly (`ceed_setup()`), unless the resource has one.
+- Two L40S, one rank each (`-use_gpu_aware_mpi 0`): the operator checks pass
+  (`-verify_only`); 100 x 100 x 10 and 200 x 200 x 10 solve (200: SNES 10, KSP 77, 3.1 s
+  per time step; one card: 11 / 81, 2.9 s, so no gain in time at this size). 300 x 300
+  and 400 x 400 fail in the first `MatPtAP()` of `PCSetUp_MG()`:
+  `CUSPARSE_STATUS_INSUFFICIENT_RESOURCES` in
+  `MatProductSymbolic_SeqAIJCUSPARSE_SeqAIJCUSPARSE()` called by
+  `MatProductSymbolic_MPIAIJBACKEND()` (`mpiaij.c:7419`, the product
+  `P_loc^T (A_off P_oth)`; the second `cusparseSpGEMM_compute()`, `aijcusparse.cu:2217`),
+  on both ranks, with 11 GB or less of 46 GB in use on each card. Not understood.
+  `-matptap_backend_pothbind` is accepted and does not help.
+- So Galerkin coarse operators computed by PETSc on GPUs limit this solver twice: memory
+  on one card, a failure on several. Coarse operators assembled from the coarse grids
+  avoid both.
+- A process that hangs keeps its GPU memory: after interrupting a run check
+  `nvidia-smi --query-compute-apps=pid,used_memory --format=csv`. (A run with `-info :mat`
+  hung in the GAMG setup once; not reproduced.)
 - Creating the matrix (`MatSetPreallocationCOO()`) takes 12 s at 300 x 300, on the host:
   a one-time cost with `-fixed_matrix`.
+
+### 6.9 Coarse operators assembled on coarse grids
+
+`-bp_pc_mg_galerkin none` with `-assembly ceed`: no Galerkin products. This is PISM's
+default on CPUs and needs nothing new from PETSc:
+
+- With a DM attached to SNES and no Galerkin products, PCMG asks for the operator of each
+  coarse level through `KSPComputeOperators_SNES()`, which calls the Jacobian callback
+  of SNES with the DM of that level (`SNESGetDM()`), the solution restricted to it and
+  a matrix created by `DMCreateMatrix()`. PISM's `Blatter::jacobian_callback()` is
+  called this way; `ceed_jacobian()` is, too.
+- `ceed_level()` creates libCEED objects for such a grid the first time it sees it: the
+  same code as for the finest grid (`setup_data()`), with the number of vertical levels
+  of that grid, the ice hardness restricted to it by the existing restriction hook and
+  the same 2D inputs. Coarse levels get the Jacobian operators only (no loads). The
+  sparsity pattern is set on the matrix PCMG created (`MatSetPreallocationCOO()`;
+  `DMSetMatrixPreallocateSkip()` on coarse DMs avoids computing one that is thrown away).
+- Coarse-level data are destroyed with the data of the finest level, i.e. when the
+  geometry changes. `-keep_matrix` and `-fixed_matrix` apply to each level: a coarse
+  matrix belongs to the preconditioner and is kept with it (`-keep_solver`).
+- PETSc evaluates the *residual* on each coarse grid before asking for the Jacobian
+  ("ComputeFunction is always called before ComputeJacobian") and discards it.
+  `ceed_function()` returns zero right away for a coarse grid. PISM computes these
+  residuals: one per coarse level per Newton step, on CPUs, too.
+- The block size of coarse matrices comes from the DM, so the work-around of section 4.1
+  (`fix_level_block_sizes`) has nothing to do.
+- Checks (`-verify_coarse`): each Jacobian assembled on a coarse level is compared to
+  the one `native_jacobian()` assembles there, applying both to a random vector. On
+  CPUs they agree to 1e-12 or better on both coarse levels of the 3-level setup
+  (ISMIP-HOM C and marine-41, 1 and 2 ranks, with and without `-keep_matrix` or
+  `-fixed_matrix`), and the solves take the same number of iterations as the native
+  path with re-discretized coarse operators (ISMIP-HOM C, 40 x 40 x 10, 2 ranks: SNES 10,
+  KSP 22; marine-41, 1 rank: 8 / 15). Tests: `pair.*.mg-coarse.*`,
+  `solve.*.mg-coarse` (35 tests).
+- One difference: marine-41 on 2 ranks takes 9 / 16 instead of 8 / 15 unless
+  `-fixed_matrix` is used (then it is 8 / 15 and the solution agrees with the native
+  path to 14 digits). Presumably GAMG aggregates differently if ice-free entries are
+  missing from the coarsest matrix. Not confirmed.
+- Cost on one CPU core (ISMIP-HOM C, 100 x 100 x 10, Chebyshev/Jacobi x 4,
+  `-fixed_matrix -keep_solver`, third time step): 12.5 s and KSP 43 with Galerkin
+  operators, 14.2 s and KSP 48 with operators assembled on coarse grids. (Section 6.6:
+  Galerkin operators are worth 20% with PISM's assembly.)
+- GPUs: not measured yet. Each level adds libCEED operators (and their kernels) to
+  every setup.
 
 ## 7. Open questions
 

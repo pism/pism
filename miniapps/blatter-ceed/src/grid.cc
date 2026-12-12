@@ -22,6 +22,7 @@
  */
 
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -290,6 +291,16 @@ static PetscErrorCode blatter_coarsening_hook(DM dm_fine, DM dm_coarse, void *ct
 
   PetscCall(setup_level(dm_coarse, mg_levels));
   PetscCall(DMCoarsenHookAdd(dm_coarse, blatter_coarsening_hook, blatter_restriction_hook, ctx));
+
+  // libCEED assembly: the sparsity pattern of a coarse-level matrix is set by
+  // ceed_level(), so DMCreateMatrix() (called by PETSc) does not have to compute one
+  {
+    char assembly[64] = "";
+    PetscCall(PetscOptionsGetString(NULL, NULL, "-assembly", assembly, sizeof(assembly), NULL));
+    if (strcmp(assembly, "ceed") == 0) {
+      PetscCall(DMSetMatrixPreallocateSkip(dm_coarse, PETSC_TRUE));
+    }
+  }
 
   // 3D
   PetscCall(create_restriction(dm_fine, dm_coarse, "3D_DM"));

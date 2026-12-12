@@ -28,13 +28,14 @@
 #            EXTRA="-keep_matrix" keeps the matrix if its sparsity pattern did not change,
 #            "-fixed_matrix" uses a matrix with the pattern of the whole grid,
 #            "-keep_solver" keeps the solver, too.
-#   EXTRA    additional options
+#   EXTRA    additional options. "-bp_pc_mg_galerkin none" (libCEED) assembles coarse
+#            operators on coarse grids instead of computing Galerkin products.
 #   ASSEMBLY "ceed" (default) or "native" (CPU only; uses re-discretized coarse operators
 #            unless EXTRA contains "-bp_pc_mg_galerkin both")
 #   LOGDIR   keep complete outputs (with -log_view) in this directory
 #
-# Setups (all use multigrid with semi-coarsening in the vertical direction and Galerkin
-# coarse operators):
+# Setups (all use multigrid with semi-coarsening in the vertical direction and, with
+# libCEED, Galerkin coarse operators unless EXTRA says otherwise):
 #
 #   production  the one used in real-geometry runs of PISM: FGMRES preconditioned by 3
 #               levels of multigrid (Mz = 10, coarsening factor 3: 10 -> 4 -> 2), GMRES

@@ -65,12 +65,15 @@ set(lu -bp_ksp_type preonly -bp_pc_type lu)
 # "Exact" in parallel without a parallel direct solver.
 set(redundant -bp_ksp_type preonly -bp_pc_type redundant)
 # PISM's multigrid preconditioner (semi-coarsening in the vertical direction) with Galerkin
-# coarse grid operators, the only kind available to the libCEED path.
+# coarse grid operators.
 set(mg
   -bp_ksp_rtol 1e-10
   -bp_pc_type mg -bp_pc_mg_galerkin both
   -bp_mg_levels_ksp_type richardson -bp_mg_levels_pc_type sor
   -bp_mg_coarse_ksp_type preonly -bp_mg_coarse_pc_type redundant)
+# added to `mg`: coarse grid operators assembled on coarse grids. -verify_coarse (libCEED
+# path) compares each of them to the one assembled by the native code.
+set(coarse -bp_pc_mg_galerkin none -verify_coarse)
 
 # Multigrid levels: Mz has to be equal to A * C^(N - 1) + 1 where C is the coarsening
 # factor and N is the number of levels. Sets `result` to an empty list if a case does not
@@ -219,7 +222,13 @@ foreach(case ismip-hom-d-010 marine-41)
   foreach(matrix fixed keep)
     run(solve ${case}:ceed:${matrix}-matrix:mg 2 ${case} --
       -assembly ceed -ceed ${default_backend} -time_steps 2 -${matrix}_matrix -keep_solver ${solver})
+    # coarse-level matrices belong to the preconditioner and are kept with it
+    run(solve ${case}:ceed:${matrix}-matrix:mg-coarse 2 ${case} --
+      -assembly ceed -ceed ${default_backend} -time_steps 2 -${matrix}_matrix -keep_solver ${solver} ${coarse})
   endforeach()
+  # a new solver (and new coarse-level matrices) in each step
+  run(solve ${case}:ceed:mg-coarse 2 ${case} --
+    -assembly ceed -ceed ${default_backend} -time_steps 2 ${solver} ${coarse})
 endforeach()
 
 # Picard iteration: linear convergence, so it needs many iterations. Uses full steps: with
@@ -245,6 +254,10 @@ foreach(case ${cases})
       # residual norm close to the tolerance can end up on either side of it
       run(pair ${case}:mg:np${np} ${np} ${case} --tolerance 1e-9 --ksp-slack 2 --
         -ceed ${default_backend} ${solver})
+      # coarse grid operators assembled on coarse grids (what PISM does), each compared
+      # to the native one
+      run(pair ${case}:mg-coarse:np${np} ${np} ${case} --tolerance 1e-9 --ksp-slack 2 --
+        -ceed ${default_backend} ${solver} ${coarse})
     endforeach()
   endif()
 endforeach()

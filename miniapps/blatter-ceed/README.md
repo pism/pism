@@ -248,13 +248,17 @@ Options (see also `./build/blatter -help`):
 | `-fixed_matrix` | create the Jacobian matrix once, with the sparsity pattern of the whole grid (ice-free elements included), and scatter the blocks libCEED computes into it: the matrix does not depend on the geometry |
 | `-keep_solver` | with `-time_steps`: keep the solver (SNES, KSP, PC) from one step to the next, as PISM does (only while the matrix is kept: see `PORTING_NOTES.md`, section 6.4) |
 | `-verify`, `-verify_only` | compare operators of the two paths at a random state |
+| `-verify_coarse` | libCEED path with `-bp_pc_mg_galerkin none`: compare each Jacobian assembled on a coarse multigrid level to the native one |
 | `-o file` | save the solution (PETSc binary, natural ordering, shape `(My, Mx, Mz, 2)`) |
 | `-bp_...` | solver options with the same prefix as in PISM, e.g. `-bp_pc_type mg -bp_pc_mg_levels 2` |
 | `-glen_n`, `-softness`, `-sliding_law`, `-sliding_q`, ... | physical parameters (PISM's defaults) |
 
 Multigrid: as in PISM, coarse levels are coarsened in the vertical direction only, by
-`-coarsening_factor`. The native path rediscretizes on coarse levels (PISM's default); the
-libCEED path uses Galerkin coarse operators (`-bp_pc_mg_galerkin both`, set automatically).
+`-coarsening_factor`. The native path rediscretizes on coarse levels (PISM's default). The
+libCEED path uses Galerkin coarse operators unless told otherwise (`-bp_pc_mg_galerkin
+both`, set automatically); with `-bp_pc_mg_galerkin none` it assembles coarse operators on
+the coarse grids, too (`ceed_level()` in `src/ceed/setup.cc`; `PORTING_NOTES.md`, section
+6.9).
 
 ## Layout
 

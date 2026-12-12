@@ -41,6 +41,8 @@ static const char help[] =
     "  -fixed_matrix       create the Jacobian matrix once, with the sparsity pattern of the\n"
     "                      whole grid (ice-free elements included)\n"
     "  -keep_solver        with -time_steps: keep the solver (SNES, KSP, PC), as PISM does\n"
+    "  -verify_coarse      with -assembly ceed and -bp_pc_mg_galerkin none: compare Jacobians\n"
+    "                      assembled on coarse multigrid levels to native ones\n"
     "  -fix_level_block_sizes <b>  set block sizes of coarse-level operators of PCMG (default:\n"
     "                      true; works around a PETSc issue with GPU matrices)\n"
     "  -o <file>           save the solution (PETSc binary Vec, natural ordering)\n"
@@ -620,8 +622,9 @@ static PetscErrorCode run(PetscBool *success) {
         PetscCall(SNESSetFunction(snes, NULL, ceed_function, &app));
         PetscCall(SNESSetJacobian(snes, A, J, ceed_jacobian, &app));
 
-        // libCEED operators exist on the finest grid only: coarse grid operators of the
-        // multigrid preconditioner have to be Galerkin products
+        // Coarse grid operators of the multigrid preconditioner are Galerkin products
+        // unless told otherwise. With "-bp_pc_mg_galerkin none" PETSc calls
+        // ceed_jacobian() for each coarse grid, as PISM does: see ceed_level().
         char      pc_type[64] = "";
         PetscBool set         = PETSC_FALSE;
         PetscCall(PetscOptionsGetString(NULL, prefix, "-pc_type", pc_type, sizeof(pc_type), NULL));
@@ -711,7 +714,7 @@ static PetscErrorCode run(PetscBool *success) {
 
       PetscCall(PetscPrintf(app.comm, "Blatter solver: %s. SNES: %d, KSP: %d\n", SNESConvergedReasons[reason],
                             (int)snes_it, (int)ksp_it));
-      if (reason <= 0) {
+      if (reason <= 0 or app.coarse_check_failed) {
         *success = PETSC_FALSE;
       }
 

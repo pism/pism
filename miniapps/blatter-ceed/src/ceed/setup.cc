@@ -195,9 +195,11 @@ PetscErrorCode create_element_lists(BlatterApp *app, ElementLists &result) {
   int    node_type[Nk];
   double bottom_elevation[Nk], ice_thickness[Nk], surface_elevation[Nk], sea_level[Nk], floatation[Nk], z[Nk];
 
-  bool need_basal   = problem.sliding or problem.has_base_load,
-       need_top     = problem.has_surface_load,
-       need_lateral = problem.ocean_pressure or problem.has_lateral_load;
+  const bool loads = not app->ceed->jacobian_only;
+
+  bool need_basal   = problem.sliding or (problem.has_base_load and loads),
+       need_top     = problem.has_surface_load and loads,
+       need_lateral = (problem.ocean_pressure or problem.has_lateral_load) and loads;
 
   // loop over elements owned by this rank
   for (int j = info.ys; j < info.ys + info.ym; j++) {
@@ -436,7 +438,9 @@ PetscErrorCode setup_volume(BlatterApp *app, const ElementLists &lists, CeedVect
   }
 
   // load
-  if (app->problem->driving_stress) {
+  if (d->jacobian_only) {
+    // nothing to do
+  } else if (app->problem->driving_stress) {
     CeedQFunction qf;
     CeedOperator  op;
     PetscCall(create_qfunction(ceed, blatter_qf_driving_stress, d->context, &qf));
@@ -886,7 +890,7 @@ PetscErrorCode setup_coo(BlatterApp *app) {
   if (d->pattern_kept) {
     // -keep_matrix: the pattern is the one of the matrix we have already. Entries are
     // needed to create a matrix, so there is nothing to compute.
-    d->coo_ceed_size = kept_matrix.coo_ceed_size;
+    d->coo_ceed_size = kept_matrix(d->level).coo_ceed_size;
   } else if (d->op_jacobian != nullptr) {
     CeedSize n_entries = 0;
     CeedInt *rows = nullptr, *cols = nullptr;
@@ -939,7 +943,7 @@ PetscErrorCode setup_coo(BlatterApp *app) {
   }
   PetscCall(VecRestoreArrayRead(d->mask_local, &mask));
 
-  d->coo_size = d->pattern_kept ? kept_matrix.coo_size : (PetscCount)d->coo_i.size();
+  d->coo_size = d->pattern_kept ? kept_matrix(d->level).coo_size : (PetscCount)d->coo_i.size();
 
   // CeedVector does not allow zero length
   CeedSize length = std::max((CeedSize)d->coo_size, (CeedSize)1);
@@ -1232,7 +1236,12 @@ PetscErrorCode check_pattern(BlatterApp *app, const ElementLists &lists) {
   PetscBool keep = PETSC_FALSE;
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-keep_matrix", &keep, NULL));
 
-  PetscMPIInt same = (keep and kept_matrix.J != nullptr and kept_matrix.signature == hash) ? 1 : 0, all_same = 0;
+  // On coarse levels the matrix belongs to the multigrid preconditioner: what was kept is
+  // of use only if this is the same matrix.
+  const KeptMatrix &kept = kept_matrix(d->level);
+  const bool        have = kept.J != nullptr and (d->target == nullptr or d->target == kept.J);
+
+  PetscMPIInt same = (keep and have and kept.signature == hash) ? 1 : 0, all_same = 0;
   PetscCallMPI(MPI_Allreduce(&same, &all_same, 1, MPI_INT, MPI_LAND, app->comm));
   d->pattern_kept = all_same != 0;
 
@@ -1241,7 +1250,7 @@ PetscErrorCode check_pattern(BlatterApp *app, const ElementLists &lists) {
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-fixed_matrix", &fixed, NULL));
   d->fixed = fixed == PETSC_TRUE;
   if (d->fixed) {
-    d->pattern_kept = kept_matrix.J != nullptr;
+    d->pattern_kept = have;
   }
   PetscFunctionReturn(PETSC_SUCCESS);
 }
@@ -1300,11 +1309,22 @@ PetscErrorCode ceed_apply_bc(BlatterApp *app, Vec X, Vec X_local) {
  * prescribed nodes) and b contains boundary values.
  */
 PetscErrorCode ceed_function(SNES snes, Vec X, Vec F, void *ctx) {
-  (void)snes;
   PetscFunctionBeginUser;
 
   BlatterApp *app = (BlatterApp *)ctx;
   CeedData   *d   = app->ceed;
+
+  // PETSc evaluates the residual on a coarse grid before it asks for the Jacobian there
+  // ("ComputeFunction is always called before ComputeJacobian": KSPComputeOperators_SNES())
+  // and does not use the result. ceed_jacobian() does not need this call.
+  if (snes != NULL) {
+    DM da;
+    PetscCall(SNESGetDM(snes, &da));
+    if (da != app->da) {
+      PetscCall(VecZeroEntries(F));
+      PetscFunctionReturn(PETSC_SUCCESS);
+    }
+  }
 
   PetscCall(ceed_apply_bc(app, X, d->X_local));
 
@@ -1351,6 +1371,9 @@ static bool is_gpu_resource(const std::string &resource) {
   return resource.rfind("/gpu", 0) == 0;
 }
 
+static PetscErrorCode setup_data(BlatterApp *app);
+static PetscErrorCode destroy_data(CeedData *d);
+
 PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
   PetscFunctionBeginUser;
 
@@ -1359,6 +1382,11 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
 
   CeedData *d = new CeedData;
   app->ceed   = d;
+  {
+    PetscInt level = 0;
+    PetscCall(DMGetCoarsenLevel(app->da, &level));
+    PetscCheck(level == 0, app->comm, PETSC_ERR_ARG_WRONG, "ceed_setup() has to be used with the finest grid");
+  }
 
   if (saved_ceed != nullptr) {
     d->ceed    = saved_ceed;
@@ -1377,7 +1405,16 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
     PetscCheck(CeedInit(r.c_str(), &d->ceed) == CEED_ERROR_SUCCESS, PETSC_COMM_SELF, PETSC_ERR_LIB,
                "failed to initialize libCEED with the resource %s", r.c_str());
   }
-  Ceed ceed = d->ceed;
+
+  PetscCall(setup_data(app));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Create everything in `app->ceed` except for the Ceed object, for the grid `app->da`. */
+static PetscErrorCode setup_data(BlatterApp *app) {
+  PetscFunctionBeginUser;
+  CeedData *d    = app->ceed;
+  Ceed      ceed = d->ceed;
 
   PetscLogDouble t;
   PetscCall(PetscTime(&t));
@@ -1465,6 +1502,9 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
     d->setup_time[CeedData::SETUP_BASAL] = elapsed(&t);
 
     // Neumann terms
+    if (d->jacobian_only) {
+      // nothing to do
+    } else {
     if (problem.has_base_load) {
       for (const auto &set : basal) {
         PetscCall(add_face_load(app, *set.faces, set.Q1d, LOAD_BASE, geometry, load));
@@ -1483,10 +1523,11 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
         PetscCall(add_face_load(app, *set.faces, set.Q1d, LOAD_LATERAL, geometry, load));
       }
     }
+    } // end of "if (not d->jacobian_only)"
   }
 
   // convert the load vector to a PETSc global vector
-  {
+  if (not d->jacobian_only) {
     const CeedScalar *from;
     PetscScalar      *to;
     PetscCallCeed(ceed, CeedVectorGetArrayRead(load, CEED_MEM_HOST, &from));
@@ -1512,6 +1553,89 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
   }
   d->setup_time[CeedData::SETUP_COO] = elapsed(&t);
 
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*!
+ * libCEED data of a coarse level of the multigrid preconditioner.
+ *
+ * PETSc calls the Jacobian callback of SNES for the grid of each level if coarse
+ * operators are not Galerkin products (-bp_pc_mg_galerkin none), with the solution
+ * restricted to that grid: see KSPComputeOperators_SNES() in PETSc. This is how PISM gets
+ * its coarse operators. The first such call for a level creates what the Jacobian needs
+ * there: the same objects as on the finest grid, built by the same code from the 2D
+ * inputs, the number of vertical levels of this grid and the ice hardness restricted to
+ * it (blatter_restriction_hook() in grid.cc), and the sparsity pattern of `J`.
+ *
+ * Coarse-level data are destroyed with the data of the finest level (ceed_destroy()), so
+ * they follow changes of the geometry.
+ */
+PetscErrorCode ceed_level(BlatterApp *app, DM da, Mat J, CeedData **result) {
+  PetscFunctionBeginUser;
+  CeedData *fine = app->ceed;
+
+  PetscInt level = 0;
+  PetscCall(DMGetCoarsenLevel(da, &level));
+  PetscCheck(level > 0, app->comm, PETSC_ERR_ARG_WRONG, "expected the grid of a coarse level");
+
+  auto found = fine->coarse.find(level);
+  if (found != fine->coarse.end() and found->second->target == J) {
+    *result = found->second;
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+
+  PetscLogDouble t;
+  PetscCall(PetscTime(&t));
+
+  // a different matrix (a new preconditioner): start over
+  if (found != fine->coarse.end()) {
+    PetscCall(destroy_data(found->second));
+    CeedDestroy(&found->second->ceed);
+    delete found->second;
+    fine->coarse.erase(found);
+  }
+
+  CeedData *d      = new CeedData;
+  d->level         = level;
+  d->jacobian_only = true;
+  d->target        = J;
+  PetscCallCeed(fine->ceed, CeedReferenceCopy(fine->ceed, &d->ceed));
+  fine->coarse[level] = d;
+
+  {
+    LevelScope scope(app, da, d);
+    PetscCall(setup_data(app));
+  }
+
+  KeptMatrix &kept = kept_matrix(level);
+  if (not d->pattern_kept) {
+    // MatSetPreallocationCOO() is allowed to modify its arguments, which are not needed
+    // after this
+    PetscCall(MatSetPreallocationCOO(J, d->coo_size, d->coo_i.data(), d->coo_j.data()));
+    PetscCall(MatSetOption(J, MAT_SYMMETRIC, PETSC_TRUE));
+
+    PetscBool keep = PETSC_FALSE;
+    PetscCall(PetscOptionsGetBool(NULL, NULL, "-keep_matrix", &keep, NULL));
+    PetscCall(MatDestroy(&kept.J));
+    if (keep or d->fixed) {
+      kept.J = J;
+      PetscCall(PetscObjectReference((PetscObject)J));
+      kept.signature     = d->pattern_signature;
+      kept.coo_ceed_size = d->coo_ceed_size;
+      kept.coo_size      = d->coo_size;
+    }
+  } else {
+    // this matrix was assembled (and used in matrix products) before: see the comment
+    // about copying values to the host in ceed_jacobian()
+    PetscCall(PetscObjectGetId((PetscObject)J, &d->synced_matrix));
+  }
+  // not needed any more
+  std::vector<PetscInt>().swap(d->coo_i);
+  std::vector<PetscInt>().swap(d->coo_j);
+
+  fine->coarse_setup_time += elapsed(&t);
+
+  *result = d;
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -1569,6 +1693,10 @@ PetscErrorCode ceed_report_setup_times(BlatterApp *app) {
                         total, t[CeedData::SETUP_BC], t[CeedData::SETUP_LISTS], t[CeedData::SETUP_GEOMETRY],
                         t[CeedData::SETUP_VOLUME], t[CeedData::SETUP_BASAL], t[CeedData::SETUP_LOADS],
                         t[CeedData::SETUP_COO]));
+  if (not app->ceed->coarse.empty()) {
+    PetscCall(PetscPrintf(app->comm, "  (libCEED setup of %d coarse level(s), a part of the solve: %.3f s)\n",
+                          (int)app->ceed->coarse.size(), app->ceed->coarse_setup_time));
+  }
   if (app->ceed->pattern_kept) {
     PetscCall(PetscPrintf(app->comm, app->ceed->fixed ? "  (the matrix has the pattern of the whole grid: kept it)\n" :
                                                        "  (the sparsity pattern did not change: kept the matrix)\n"));
@@ -1576,9 +1704,16 @@ PetscErrorCode ceed_report_setup_times(BlatterApp *app) {
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
-PetscErrorCode ceed_destroy(BlatterApp *app, bool keep_ceed) {
+/*! Destroy everything in `d` except for the Ceed object, including data of coarse levels. */
+static PetscErrorCode destroy_data(CeedData *d) {
   PetscFunctionBeginUser;
-  CeedData *d = app->ceed;
+
+  for (auto &level : d->coarse) {
+    PetscCall(destroy_data(level.second));
+    CeedDestroy(&level.second->ceed);
+    delete level.second;
+  }
+  d->coarse.clear();
 
   PetscCall(VecDestroy(&d->X_local));
   PetscCall(VecDestroy(&d->Y_local));
@@ -1605,9 +1740,17 @@ PetscErrorCode ceed_destroy(BlatterApp *app, bool keep_ceed) {
   CeedOperatorDestroy(&d->op_residual);
   CeedOperatorDestroy(&d->op_jacobian);
   CeedQFunctionContextDestroy(&d->context);
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode ceed_destroy(BlatterApp *app, bool keep_ceed) {
+  PetscFunctionBeginUser;
+  CeedData *d = app->ceed;
+
+  PetscCall(destroy_data(d));
   if (not keep_ceed) {
     // see -keep_matrix
-    PetscCall(MatDestroy(&kept_matrix.J));
+    PetscCall(kept_matrices_destroy());
   }
   if (keep_ceed) {
     saved_ceed = d->ceed;

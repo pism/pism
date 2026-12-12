@@ -66,7 +66,20 @@ PetscErrorCode ceed_mult(Mat A, Vec dX, Vec Y) {
 
 } // end of the anonymous namespace
 
-KeptMatrix kept_matrix;
+static std::map<PetscInt, KeptMatrix> kept_matrices;
+
+KeptMatrix &kept_matrix(PetscInt level) {
+  return kept_matrices[level];
+}
+
+PetscErrorCode kept_matrices_destroy() {
+  PetscFunctionBeginUser;
+  for (auto &k : kept_matrices) {
+    PetscCall(MatDestroy(&k.second.J));
+  }
+  kept_matrices.clear();
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
 
 /*!
  * Create matrices used by the libCEED path: `J` is the assembled Jacobian, `A` is either
@@ -74,13 +87,14 @@ KeptMatrix kept_matrix;
  */
 PetscErrorCode ceed_create_matrices(BlatterApp *app, PetscBool matrix_free, Mat *A, Mat *J) {
   PetscFunctionBeginUser;
-  CeedData *d = app->ceed;
+  CeedData   *d    = app->ceed;
+  KeptMatrix &kept = kept_matrix(0);
 
   // DMCreateMatrix() gives us the right type (-bp_dm_mat_type), sizes and parallel layout;
   // the sparsity pattern comes from libCEED.
   if (d->pattern_kept) {
     // -keep_matrix: the matrix created for the previous setup has the same pattern
-    *J = kept_matrix.J;
+    *J = kept.J;
     PetscCall(PetscObjectReference((PetscObject)*J));
   } else {
     PetscCall(DMSetMatrixPreallocateSkip(app->da, PETSC_TRUE));
@@ -96,12 +110,12 @@ PetscErrorCode ceed_create_matrices(BlatterApp *app, PetscBool matrix_free, Mat 
     PetscBool keep = PETSC_FALSE;
     PetscCall(PetscOptionsGetBool(NULL, NULL, "-keep_matrix", &keep, NULL));
     if (keep or d->fixed) {
-      PetscCall(MatDestroy(&kept_matrix.J));
-      kept_matrix.J = *J;
+      PetscCall(MatDestroy(&kept.J));
+      kept.J = *J;
       PetscCall(PetscObjectReference((PetscObject)*J));
-      kept_matrix.signature     = d->pattern_signature;
-      kept_matrix.coo_ceed_size = d->coo_ceed_size;
-      kept_matrix.coo_size      = d->coo_size;
+      kept.signature     = d->pattern_signature;
+      kept.coo_ceed_size = d->coo_ceed_size;
+      kept.coo_size      = d->coo_size;
     }
   }
 
@@ -142,17 +156,116 @@ PetscErrorCode ceed_sync_next_assembly(BlatterApp *app) {
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+static PetscErrorCode assemble_jacobian(BlatterApp *app, Vec X, Mat A, Mat J);
+static PetscErrorCode check_coarse_jacobian(BlatterApp *app, DM da, CeedData *d, Vec X, Mat J);
+
 /*!
  * Linearize the residual at `X`: updates the state used by the matrix-free operator and
  * assembles `J`.
  */
 PetscErrorCode ceed_jacobian(SNES snes, Vec X, Mat A, Mat J, void *ctx) {
-  (void)snes;
   PetscFunctionBeginUser;
 
-  BlatterApp *app  = (BlatterApp *)ctx;
-  CeedData   *d    = app->ceed;
-  Ceed        ceed = d->ceed;
+  BlatterApp *app = (BlatterApp *)ctx;
+
+  // A coarse level of the multigrid preconditioner (see ceed_level()): `snes` refers to
+  // the grid of that level, `X` is the solution restricted to it.
+  DM da = app->da;
+  if (snes != NULL) {
+    PetscCall(SNESGetDM(snes, &da));
+  }
+  if (da != app->da) {
+    CeedData *level;
+    PetscCall(ceed_level(app, da, J, &level));
+    {
+      LevelScope scope(app, da, level);
+      PetscCall(assemble_jacobian(app, X, A, J));
+    }
+    PetscCall(check_coarse_jacobian(app, da, level, X, J));
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+
+  PetscCall(assemble_jacobian(app, X, A, J));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*!
+ * -verify_coarse: compare the Jacobian assembled by libCEED on a coarse level to the one
+ * assembled by the native code, applying both to a random vector.
+ */
+static PetscErrorCode check_coarse_jacobian(BlatterApp *app, DM da, CeedData *d, Vec X, Mat J) {
+  PetscFunctionBeginUser;
+
+  PetscBool   check = PETSC_FALSE;
+  PetscReal   tol   = 1e-10;
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-verify_coarse", &check, NULL));
+  PetscCall(PetscOptionsGetReal(NULL, NULL, "-verify_tolerance", &tol, NULL));
+  if (not check) {
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+
+  Mat N;
+  PetscCall(DMSetMatrixPreallocateSkip(da, PETSC_FALSE));
+  PetscCall(DMCreateMatrix(da, &N));
+  PetscCall(DMSetMatrixPreallocateSkip(da, PETSC_TRUE));
+  {
+    DMDALocalInfo info;
+    Vec           X_local;
+    PetscCall(DMDAGetLocalInfo(da, &info));
+    PetscCall(DMGetLocalVector(da, &X_local));
+    PetscCall(DMGlobalToLocal(da, X, INSERT_VALUES, X_local));
+    const Vector2d ***x;
+    PetscCall(DMDAVecGetArrayRead(da, X_local, &x));
+    PetscCall(native_jacobian(&info, x, N, N, app));
+    PetscCall(DMDAVecRestoreArrayRead(da, X_local, &x));
+    PetscCall(DMRestoreLocalVector(da, &X_local));
+  }
+
+  Vec dX, Y1, Y2;
+  PetscCall(DMGetGlobalVector(da, &dX));
+  PetscCall(DMGetGlobalVector(da, &Y1));
+  PetscCall(DMGetGlobalVector(da, &Y2));
+  PetscCall(VecSetRandom(dX, NULL));
+  PetscCall(MatMult(J, dX, Y1));
+  PetscCall(MatMult(N, dX, Y2));
+
+  // free and prescribed degrees of freedom separately: see verify_operators() in main.cc
+  PetscReal difference[2] = { 0, 0 };
+  int       n             = 0;
+  for (Vec mask : { d->mask, d->not_mask }) {
+    PetscReal norm;
+    PetscCall(VecWAXPY(d->work, -1.0, Y2, Y1));
+    PetscCall(VecPointwiseMult(d->work, d->work, mask));
+    PetscCall(VecNorm(d->work, NORM_2, &difference[n]));
+    PetscCall(VecPointwiseMult(d->work, Y2, mask));
+    PetscCall(VecNorm(d->work, NORM_2, &norm));
+    if (norm > 0) {
+      difference[n] /= norm;
+    }
+    ++n;
+  }
+  bool ok = difference[0] <= tol and difference[1] <= tol; // false for NaN
+  if (not ok) {
+    app->coarse_check_failed = true;
+  }
+  PetscCall(PetscPrintf(app->comm,
+                        "verify: coarse level %d Jacobian, |ceed - native| / |native| %10.3e, at prescribed nodes "
+                        "%10.3e %s\n",
+                        (int)d->level, (double)difference[0], (double)difference[1], ok ? "ok" : "FAILED"));
+
+  PetscCall(DMRestoreGlobalVector(da, &dX));
+  PetscCall(DMRestoreGlobalVector(da, &Y1));
+  PetscCall(DMRestoreGlobalVector(da, &Y2));
+  PetscCall(MatDestroy(&N));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Assemble the Jacobian for the grid `app->da` using `app->ceed`. */
+static PetscErrorCode assemble_jacobian(BlatterApp *app, Vec X, Mat A, Mat J) {
+  PetscFunctionBeginUser;
+
+  CeedData *d    = app->ceed;
+  Ceed      ceed = d->ceed;
 
   // copy the current state (with boundary conditions applied) to the vector used as a
   // passive input of Jacobian operators

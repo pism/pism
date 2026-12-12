@@ -20,6 +20,7 @@
 #ifndef BLATTER_CEED_INTERNAL_HH
 #define BLATTER_CEED_INTERNAL_HH
 
+#include <map>
 #include <vector>
 
 #include <ceed.h>
@@ -40,6 +41,23 @@
 /*! libCEED objects and the PETSc vectors used to apply them. */
 struct CeedData {
   Ceed ceed = nullptr;
+
+  /*! @name Multigrid levels (see ceed_level())
+   *
+   * `level` is the number of times the grid of this object was coarsened (0: the grid of
+   * the solver). Data of coarser grids are created when the Jacobian is first assembled
+   * there, belong to the finest level, and contain what the Jacobian needs
+   * (`jacobian_only`). `target` is the matrix the Jacobian is assembled into (levels > 0:
+   * it belongs to the multigrid preconditioner).
+   */
+  ///@{
+  PetscInt                       level         = 0;
+  bool                           jacobian_only = false;
+  Mat                            target        = nullptr;
+  std::map<PetscInt, CeedData *> coarse;
+  //! wall clock time spent setting up coarse levels
+  double coarse_setup_time = 0.0;
+  ///@}
 
   //! number of nodes in a local (ghosted) vector
   PetscInt n_nodes = 0;
@@ -136,7 +154,10 @@ struct KeptMatrix {
   PetscInt64 signature     = 0;
   PetscCount coo_ceed_size = 0, coo_size = 0;
 };
-extern KeptMatrix kept_matrix;
+//! the matrix kept for a multigrid level (0: the finest)
+KeptMatrix &kept_matrix(PetscInt level);
+//! forget kept matrices
+PetscErrorCode kept_matrices_destroy();
 
 inline CeedMemType ceed_mem_type(PetscMemType mem_type) {
   return PetscMemTypeDevice(mem_type) ? CEED_MEM_DEVICE : CEED_MEM_HOST;
@@ -145,5 +166,26 @@ inline CeedMemType ceed_mem_type(PetscMemType mem_type) {
 /* setup.cc */
 PetscErrorCode ceed_apply(CeedData *data, CeedOperator op, Vec X_local, Vec Y_local);
 PetscErrorCode ceed_apply_bc(BlatterApp *app, Vec X, Vec X_local);
+/*! Get libCEED data for the grid `da` of a multigrid level, creating them if necessary.
+ *  `J` is the matrix the Jacobian is going to be assembled into. */
+PetscErrorCode ceed_level(BlatterApp *app, DM da, Mat J, CeedData **result);
+
+/*! Makes `app` refer to the grid and the data of a multigrid level while in scope. */
+class LevelScope {
+public:
+  LevelScope(BlatterApp *app, DM da, CeedData *data) : m_app(app), m_da(app->da), m_data(app->ceed) {
+    app->da   = da;
+    app->ceed = data;
+  }
+  ~LevelScope() {
+    m_app->da   = m_da;
+    m_app->ceed = m_data;
+  }
+
+private:
+  BlatterApp *m_app;
+  DM          m_da;
+  CeedData   *m_data;
+};
 
 #endif /* BLATTER_CEED_INTERNAL_HH */
