@@ -877,8 +877,71 @@ default on CPUs and needs nothing new from PETSc:
   `-fixed_matrix -keep_solver`, third time step): 12.5 s and KSP 43 with Galerkin
   operators, 14.2 s and KSP 48 with operators assembled on coarse grids. (Section 6.6:
   Galerkin operators are worth 20% with PISM's assembly.)
-- GPUs: not measured yet. Each level adds libCEED operators (and their kernels) to
-  every setup.
+- One L40S (section 6.8: the same runs with Galerkin operators), `-fixed_matrix
+  -keep_solver`, Chebyshev/Jacobi x 4, third time step; all `mg-coarse` tests pass there:
+
+  | grid | | SNES / KSP | time step | peak memory |
+  |---|---|---|---|---|
+  | 200 x 200 x 10 | Galerkin | 11 / 81 | 2.9 s | 13.3 GB |
+  | | coarse grids | 10 / 96 | 4.5 s | 9.6 GB |
+  | 300 x 300 x 10 | Galerkin | 11 / 118 | 6.2 s | 29.2 GB |
+  | | coarse grids | 11 / 153 | 8.5 s | 20.8 GB |
+  | 400 x 400 x 10 | Galerkin | out of memory | | |
+  | | coarse grids | 11 / 205 | 15.5 s | 36.8 GB |
+
+  Memory: 27 KB per element instead of 37 (estimated: 25), so 1.4 times more elements
+  per card. Time: 35 to 55% more per step; linear iterations: 20 to 30% more (12% on a
+  CPU at 100 x 100).
+- Where the time goes at 200 x 200 x 10 on the L40S (`-log_view`, sums over 3 steps,
+  Galerkin -> coarse grids): `KSPSolve` 3.2 -> 5.0 s, `PCSetUp` (which now contains the
+  assembly on coarse grids) 2.5 -> 10.0 s, of which more than 3 s is the setup of
+  coarse levels in the first step; `MatPtAPNumeric` 0.44 -> 0.06 s. `MatMult` calls per
+  application of the preconditioner: 50 -> 89, i.e. the solve on the coarsest level
+  does about twice the work.
+- The extra iterations come from the test, not from the method. `solve-bench.sh` keeps
+  the domain 10 km wide, so at 100 x 100 elements are 100 m wide and 1000 m thick on the
+  coarsest level. One CPU core, 100 x 100 x 10: outer KSP 43 -> 48, mean number of
+  iterations of the solve on the coarsest level 1.7 -> 2.9. With 1 km spacing
+  (`EXTRA="-L 100000 -dx 1000 -dy 1000"`, the aspect ratio of an ice sheet run): KSP 13
+  and 13, coarsest level 3.8 and 3.8, `KSPSolve` 0.58 and 0.60 s. What remains is the
+  setup: `PCSetUp` 1.9 -> 3.5 s on the CPU core.
+- The same on one L40S, 300 x 300 x 10 with 1 km spacing (`-L 300000 -dx 1000 -dy 1000`),
+  third time step:
+
+  | | SNES / KSP | time step | solve | peak memory |
+  |---|---|---|---|---|
+  | Galerkin | 10 / 12 | 3.43 s | 2.43 s | 28.9 GB |
+  | coarse grids | 10 / 13 | 4.64 s | 3.62 s | 20.3 GB |
+
+  `KSPSolve` (3 steps): 1.32 and 1.45 s. The 1.2 s per step are setup (estimates from
+  `-log_view` sums over 3 steps):
+  - +0.73 s: libCEED objects of the two coarse levels, re-created in every step (0.70 s
+    at 200 x 200, 0.73 s at 300 x 300: does not depend on the size, so presumably the
+    compilation of kernels). Avoidable if operators are kept while the lists of elements
+    do not change; the same applies to 0.55 s of the finest level.
+  - +0.8 s: 20 assemblies on coarse grids, about 0.04 s each (the finest: about 0.09 s).
+  - -0.26 s: Galerkin products (`MatPtAPNumeric` 0.86 -> 0.10 s in 3 steps).
+  - -0.24 s: `PCSetUp_GAMG+` 1.52 -> 0.80 s in 3 steps (section 6.8: GAMG appeared to be
+    set up twice with Galerkin operators).
+  The first step takes 6.6 s longer (25.6 instead of 19.0 s): 7.5 s to set up the coarse
+  levels the first time (sparsity patterns of two more matrices, computed on the host).
+- Two L40S, 2 ranks, 1 km spacing, `-fixed_matrix -keep_solver`, third time step. No
+  failures: the product that failed in section 6.8 (`mpiaij.c:7419`) is not computed.
+
+  | grid | SNES / KSP | time step | peak memory (card 0, card 1) |
+  |---|---|---|---|
+  | 300 x 300 x 10 | 10 / 13 | 4.10 s (one card: 4.64 s) | 11.0 and 10.6 GB (one card: 20.3 GB) |
+  | 400 x 400 x 10 | 17 / 20 | 8.03 s | 18.8 and 18.4 GB |
+
+  Memory splits evenly, 26 KB per element in total. The second card buys capacity, not
+  speed (12% at 300 x 300).
+- 400 x 400 x 10 on one card: SNES 10 / KSP 11, 6.53 s per step, i.e. two ranks need 17
+  Newton steps where one needs 10 and are slower in total (0.41 instead of 0.52 s per
+  Newton step). This is a property of the solver options, not of libCEED or GPUs: PISM's
+  assembly on CPU cores gives exactly the same counts (1 rank: 10 / 11, 2 ranks:
+  17 / 20). With 2 ranks the residual norm stalls near 6e-3 for 7 steps (steps 10 to
+  16), each with a linear solve that stops after 1 or 2 iterations (Eisenstat-Walker
+  tolerances). Not investigated further.
 
 ## 7. Open questions
 
