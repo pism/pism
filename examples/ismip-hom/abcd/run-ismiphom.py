@@ -172,9 +172,7 @@ def run_test(test_name, L, output_file):
 
     model = PISM.BlatterISMIPHOM(grid, Mz, coarsening_factor, tests[test_name])
 
-    stress_balance = PISM.StressBalance(grid, model, PISM.BlatterMod(model))
-
-    stress_balance.init()
+    model.init()
 
     inputs = PISM.StressBalanceInputs()
 
@@ -182,25 +180,33 @@ def run_test(test_name, L, output_file):
     inputs.basal_yield_stress = yield_stress
     inputs.enthalpy = enthalpy
 
-    stress_balance.update(inputs, True)
+    model.update(inputs, True)
+
+    # The surface velocity is the top level (sigma = 1) of the solver's grid.
+    uvelsurf = PISM.Scalar(grid, "uvelsurf")
+    uvelsurf.metadata(0).long_name("x-component of the horizontal velocity of ice at ice surface")
+    uvelsurf.metadata(0).standard_name("land_ice_surface_x_velocity")
+    uvelsurf.metadata(0).units("m s^-1").output_units("m year^-1")
+    PISM.extract_surface(model.velocity_u_sigma(), 1.0, uvelsurf)
+
+    vvelsurf = PISM.Scalar(grid, "vvelsurf")
+    vvelsurf.metadata(0).long_name("y-component of the horizontal velocity of ice at ice surface")
+    vvelsurf.metadata(0).standard_name("land_ice_surface_y_velocity")
+    vvelsurf.metadata(0).units("m s^-1").output_units("m year^-1")
+    PISM.extract_surface(model.velocity_v_sigma(), 1.0, vvelsurf)
 
     try:
         output = PISM.util.prepare_output(output_file)
 
-        # Keep the diagnostics container alive while computing 'velsurf':
-        # `stress_balance.spatial_diagnostics()[...].compute()` chained would free
-        # the container before compute() runs and segfault.
-        diagnostics = stress_balance.spatial_diagnostics()
-        velsurf = diagnostics["velsurf"].compute(geometry)
-
         # Current PISM requires each variable to be defined before it is written
-        # to a "prepared" output file. 'velsurf' is a 2-component (vector) field.
+        # to a "prepared" output file.
         def write_variable(v):
             for k in range(v.ndof()):
                 output.define_variable(v.metadata(k))
             v.write(output)
 
-        write_variable(velsurf)
+        write_variable(uvelsurf)
+        write_variable(vvelsurf)
         write_variable(geometry.ice_thickness)
         write_variable(geometry.bed_elevation)
         write_variable(geometry.ice_surface_elevation)

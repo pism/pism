@@ -172,8 +172,7 @@ def main():
     cf = int(config.get_number("stress_balance.blatter.coarsening_factor"))
 
     model = PISM.BlatterISMIPHOM(grid, Mz, cf, tests[TEST])
-    stress_balance = PISM.StressBalance(grid, model, PISM.BlatterMod(model))
-    stress_balance.init()
+    model.init()
 
     inputs = PISM.StressBalanceInputs()
     inputs.geometry = geometry
@@ -191,7 +190,7 @@ def main():
     # Time the solve itself (barriers so the timing is not skewed by load imbalance).
     comm.barrier()
     t0 = time.time()
-    stress_balance.update(inputs, True)
+    model.update(inputs, True)
     comm.barrier()
     solve_seconds = time.time() - t0
 
@@ -206,7 +205,7 @@ def main():
     # Write the vertically-averaged velocity (ubar/vbar) -- a compact field that
     # is identical across solvers when they converge to the same answer -- as a
     # self-contained file for the correctness comparison.
-    stress_balance.advective_velocity().dump(OUT)
+    model.velocity().dump(OUT)
 
 
 if __name__ == "__main__":

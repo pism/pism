@@ -204,6 +204,9 @@ Changes since v2.3.0
 
 - Fix `issue 594`_: `pism_async_writer` and `pism_ismip7_writer` hanging when the
   `netCDF4` package is built with parallel I/O support.
+- Fix `examples/ismip-hom/abcd/run-ismiphom.py` and
+  `examples/ismip-hom/benchmark/ismiphom_solve.py`: they failed with a `TypeError` because
+  they used the constructor of `StressBalance`, which is gone.
 
 Changes from 2.3.0 to 2.3.1
 ===========================
