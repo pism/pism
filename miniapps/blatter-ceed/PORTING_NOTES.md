@@ -37,8 +37,9 @@ MPICH, not GPU-aware; libCEED 1.1.2 built from source; backends `/gpu/cuda/gen` 
 - no changes to QFunctions were needed. The driver code needed two workarounds, one for
   libCEED and one for PETSc (section 4.1).
 
-Not done on the GPU: timings, and a solver that keeps everything on the GPU (the tests
-use SOR and LU, which PETSc runs on the CPU).
+Timings of residual and Jacobian evaluations on the GPU are in section 6.2. Not done on
+the GPU: a solver that keeps everything on the GPU (the tests use SOR and LU, which PETSc
+runs on the CPU).
 
 ## 2. How the pieces map
 
@@ -265,7 +266,9 @@ In rough order:
    the `eta` transform (off by default), ISMIP-HOM E and other setups reading input
    files.
 
-## 6. Performance (CPU, for orientation only)
+## 6. Performance (for orientation only)
+
+### 6.1 CPU (laptop)
 
 ISMIP-HOM C geometry on a 100 x 100 x 17 grid (160,000 elements, 340,000 unknowns),
 4 MPI ranks on a laptop (Apple M-series) that was busy with other work, so treat these as
@@ -291,10 +294,47 @@ Observations:
 - The other backends (`opt/serial`, `ref/serial`, `ref/blocked`) give the same results
   and are somewhat slower.
 
+### 6.2 GPU (workstation with an RTX 3090)
+
+ISMIP-HOM C geometry on a 200 x 200 x 17 grid (640,000 elements, 1.36 million unknowns),
+measured by `scripts/bench.sh` (`-benchmark 10`: the average of 10 evaluations after one
+warm-up evaluation; no solve). 8 MPI ranks; in the GPU columns they share the one GPU
+and PETSc uses `cuda` vectors and `aijcusparse` matrices:
+
+| | native, 8 cores | libCEED `/cpu/self/opt/blocked`, 8 cores | libCEED `/gpu/cuda/gen` | libCEED `/gpu/cuda/ref` |
+|---|---|---|---|---|
+| residual evaluation | 107 ms | 79 ms | 6.9 ms | 14 ms |
+| Jacobian assembly | 540 ms | 1218 ms | 119 ms | 140 ms |
+| first residual evaluation | 0.11 s | 0.12 s | 0.34 s | 0.04 s |
+| first Jacobian assembly | 0.60 s | 1.24 s | 0.96 s | 0.39 s |
+
+Jacobian assembly on one rank (from PETSc's `SNESJacobianEval` event in an earlier
+version of the script): native 3.8 s, libCEED on the CPU 7.0 s, `/gpu/cuda/gen` 0.12 s.
+
+Observations:
+
+- Compared to PISM's loops on 8 cores, the GPU evaluates the residual about 15 times
+  faster and assembles the Jacobian about 4.5 times faster (`/gpu/cuda/gen`). Compared
+  to one core the Jacobian is about 30 times faster.
+- Assembly on the GPU takes the same time with 1 and with 8 ranks: it is limited by the
+  GPU. What dominates it (libCEED's assembly of element matrices, `MatSetValuesCOO()`,
+  the transfer of values to the host on one rank) was not measured.
+- The first evaluations on the GPU include just-in-time compilation of QFunctions
+  (less than a second here).
+- On this machine and at this size assembly by libCEED on the CPU is about two times
+  slower than PISM's loops (on the laptop, with a problem 4 times smaller, it was about
+  the same). The reason was not investigated. Assembly stores all element matrices
+  (640,000 x 256 values, 1.3 GB) before passing them to PETSc, so memory traffic is a
+  candidate.
+- A multigrid setup with a 200 x 200 x 5 coarse grid ran out of GPU memory (24 GB) in
+  PETSc's LU factorization of the coarse operator: the coarse solver needs attention
+  before larger problems are solved on a GPU.
+
 ## 7. Open questions
 
-- GPU timings: how assembly and operator application compare to the CPU, what the
-  per-time-step setup costs; a GPU-aware MPI; a smoother that runs on the GPU.
+- On the GPU: what the per-time-step setup costs; a GPU-aware MPI; a smoother and a
+  coarse solver that run on the GPU; why libCEED's CPU assembly is slower than PISM's
+  loops at larger sizes.
 - Licensing: files lifted from PISM carry its GPL-3 headers. libCEED is BSD-2. Sharing
   this directory with libCEED developers as it is works; contributing parts of it to
   libCEED (e.g. as an example) would need the PISM authors to relicense those files.
