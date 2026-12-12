@@ -141,11 +141,12 @@ for c in $CONFIGS; do
 
   echo
   echo "== $c"
-  if grep -q "^Blatter solver" "$log"; then
-    grep -E "^Blatter solver|^Time \(sec\):|^Option left|^time step|^  (libCEED setup|matrix \(COO\)|solver objects|first residual|first Jacobian|\(again:|\(the sparsity|\(the matrix|solve) |^ +volume operators" "$log"
+  # -a: a failed run can leave binary data in its output
+  if grep -a -q "^Blatter solver" "$log"; then
+    grep -a -E "^Blatter solver|^Time \(sec\):|^Option left|^time step|^  (libCEED setup|matrix \(COO\)|solver objects|first residual|first Jacobian|\(again:|\(the sparsity|\(the matrix|solve) |^ +volume operators" "$log"
     # event name, count, time and (on GPUs) the last 7 columns: GPU Mflop/s,
     # CpuToGpu count and size (MB), GpuToCpu count and size (MB), GPU %F
-    grep -E "^($events) " "$log" | awk -v gpu="$TARGET" '{
+    grep -a -E "^($events) " "$log" | awk -v gpu="$TARGET" '{
       line = sprintf("  %-18s %6s %12s", $1, $2, $4);
       if (gpu == "gpu" && NF > 20) {
         for (k = NF - 6; k <= NF; ++k) line = line sprintf(" %9s", $k);
@@ -154,8 +155,8 @@ for c in $CONFIGS; do
   else
     # the first error and what follows it, then the end of the output
     echo "failed:"
-    grep -v "Configure options" "$log" | awk 'tolower($0) ~ /error|abort|signal/ { found = 1 } found && n < 40 { print; n++ }'
+    grep -a -v "Configure options" "$log" | awk 'tolower($0) ~ /error|abort|signal/ { found = 1 } found && n < 40 { print; n++ }'
     echo "..."
-    grep -v "Configure options" "$log" | tail -5
+    grep -a -v "Configure options" "$log" | tail -5
   fi
 done

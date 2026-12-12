@@ -37,6 +37,8 @@
 #include <functional>
 #include <string>
 
+#include <petscdevice.h>
+
 #include "ceed/internal.hh"
 #include "ceed/qfunctions.h"
 #include "native/internal.hh"
@@ -1325,6 +1327,30 @@ PetscErrorCode ceed_function(SNES snes, Vec X, Vec F, void *ctx) {
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+/*!
+ * The GPU PETSc uses on this rank (PETSc's default: the rank modulo the number of GPUs;
+ * see -device_select_cuda), or -1 if PETSc does not use a GPU.
+ */
+static PetscErrorCode petsc_gpu_id(PetscInt *id) {
+  PetscFunctionBeginUser;
+  PetscDeviceContext context;
+  PetscDevice        device;
+  PetscDeviceType    type;
+
+  *id = -1;
+  PetscCall(PetscDeviceContextGetCurrentContext(&context));
+  PetscCall(PetscDeviceContextGetDevice(context, &device));
+  PetscCall(PetscDeviceGetType(device, &type));
+  if (type != PETSC_DEVICE_HOST) {
+    PetscCall(PetscDeviceGetDeviceId(device, id));
+  }
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+static bool is_gpu_resource(const std::string &resource) {
+  return resource.rfind("/gpu", 0) == 0;
+}
+
 PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
   PetscFunctionBeginUser;
 
@@ -1338,8 +1364,18 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
     d->ceed    = saved_ceed;
     saved_ceed = nullptr;
   } else {
-    PetscCheck(CeedInit(resource, &d->ceed) == CEED_ERROR_SUCCESS, app->comm, PETSC_ERR_LIB,
-               "failed to initialize libCEED with the resource %s", resource);
+    // With several GPUs each rank has to use the same GPU in libCEED and in PETSc:
+    // libCEED uses device 0 unless told otherwise.
+    std::string r = resource;
+    if (is_gpu_resource(r) and r.find("device_id") == std::string::npos) {
+      PetscInt id = -1;
+      PetscCall(petsc_gpu_id(&id));
+      if (id >= 0) {
+        r += ":device_id=" + std::to_string(id);
+      }
+    }
+    PetscCheck(CeedInit(r.c_str(), &d->ceed) == CEED_ERROR_SUCCESS, PETSC_COMM_SELF, PETSC_ERR_LIB,
+               "failed to initialize libCEED with the resource %s", r.c_str());
   }
   Ceed ceed = d->ceed;
 
@@ -1493,6 +1529,17 @@ PetscErrorCode ceed_report(BlatterApp *app) {
   PetscCall(PetscPrintf(app->comm,
                         "libCEED: resource %s, %d elements, faces in face operators: %d basal, %d top, %d lateral\n",
                         resource, (int)global[0], (int)global[1], (int)global[2], (int)global[3]));
+  if (is_gpu_resource(resource)) {
+    PetscInt    id = -1, ids[2], minmax[2];
+    PetscMPIInt size;
+    PetscCall(petsc_gpu_id(&id));
+    ids[0] = -id;
+    ids[1] = id;
+    PetscCallMPI(MPI_Allreduce(ids, minmax, 2, MPIU_INT, MPI_MAX, app->comm));
+    PetscCallMPI(MPI_Comm_size(app->comm, &size));
+    PetscCall(PetscPrintf(app->comm, "libCEED: %d MPI rank(s) using GPUs %d to %d (the resource above is the one of rank 0)\n",
+                          (int)size, (int)-minmax[0], (int)minmax[1]));
+  }
   if (global[4] + global[5] > 0) {
     PetscCall(PetscPrintf(app->comm,
                           "libCEED: faces using the %d-point quadrature: %d basal (grounding line), %d lateral "

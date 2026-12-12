@@ -60,6 +60,16 @@ Tested setup (all 287 tests pass, with `/gpu/cuda/gen` and `/gpu/cuda/ref`):
 What it took, step by step. Sections 4.1 and 6 of `PORTING_NOTES.md` have the details
 and the timings.
 
+A second machine, a cluster node with L40S cards (compute capability 8.9, driver
+610.57, CUDA 13.3): all 411 tests pass with the same PETSc from conda-forge, Open MPI
+from conda-forge and libCEED built with `CUDA_TARGETS=sm_89` against the cluster's CUDA
+13.3.1 module. Two things were different there: environment modules loaded by default
+(a compiler, another MPI) have to be unloaded (`module purge`, then load CUDA only),
+because their `CPATH` and `CMAKE_PREFIX_PATH` win over the conda environment; and it
+helps to name the compilers, MPI wrappers and `pkg-config` of the conda environment
+explicitly when configuring (`-DCMAKE_C_COMPILER=...`, `-DMPI_C_COMPILER=...`,
+`-DPKG_CONFIG_EXECUTABLE=...`).
+
 **1. Check what the driver supports.**
 
 ```bash

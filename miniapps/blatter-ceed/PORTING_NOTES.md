@@ -732,6 +732,94 @@ The same comparison with the tolerances of PISM's first solve
   has no margins, no grounding line and no ice-free areas; one GPU is compared to 8
   cores of the same workstation, not to a node of a cluster.
 
+### 6.7 The GPU-capable smoother on a real geometry (PISM, CPUs)
+
+The speed-up on GPUs depends on replacing SOR by Chebyshev/Jacobi smoothing. Whether that
+holds up outside ISMIP-HOM can be checked with PISM as it is, on CPUs: only iteration
+counts matter. A glacier in Alaska (RGI2000-v7.0-C-01-04374, the setup of
+`examples/inverse/bench_blatter_forward.sh`: 500 m grid, 306 x 228 columns of which
+13,500 are icy, Mz = 10, `gpbld` flow law, pseudo-plastic sliding with q = 0.75, the
+`eta` transform, bootstrapped from a 100 m data set; uniform climate instead of ERA5),
+three model months, 9 Blatter solves. The solver is the one of section 6.3 (FGMRES; 3
+levels with Galerkin coarse operators; GMRES + GAMG on the coarsest level; SNES and KSP
+rtol 1e-3, Eisenstat-Walker), varying the smoother only:
+
+| | first solve (SNES / KSP) | 8 later solves | retries |
+|---|---|---|---|
+| Richardson/SOR | 11 / 70 | 77 / 77 | 0 |
+| Chebyshev/Jacobi, 4 iterations | 11 / 90 | 71 / 83 | 0 |
+| Chebyshev/Jacobi, 2 iterations | 11 / 133 | 69 / 116 | 0 |
+
+- The first solve starts from zero and uses PISM's tolerances for that case (no
+  Eisenstat-Walker, KSP rtol 1e-5): 1.3 and 1.9 times more linear iterations than with
+  SOR. On ISMIP-HOM C the first number was 1.4 (section 6.3).
+- Later solves start from the previous velocity: about one linear iteration per Newton
+  step with SOR and with 4 iterations of Chebyshev/Jacobi (83 instead of 77 in 8 solves),
+  1.5 times more with 2 iterations.
+- No solve needed PISM's retry logic. The number of icy columns grew from 13,527 to
+  13,662 during the run, so the solves are not repetitions of one another.
+- Caveats: one glacier, no floating ice; the maximum sliding speed is about 15 km/year
+  (a bootstrapped state with default till parameters), so this is not a tuned run; 2
+  MPI ranks.
+
+### 6.8 Memory on the GPU
+
+One NVIDIA L40S (46 GB), ISMIP-HOM C, one rank, the "production" solver with
+Chebyshev/Jacobi (4 iterations), `-fixed_matrix -keep_solver`; peak of `nvidia-smi`'s
+`memory.used`, sampled once per second:
+
+| grid | elements | peak | time step 2 |
+|---|---|---|---|
+| 200 x 200 x 10 | 360,000 | 13.3 GB | 2.9 s |
+| 300 x 300 x 10 | 810,000 | 29.2 GB | 6.2 s |
+| 400 x 400 x 10 | 1,440,000 | out of memory | |
+
+- About 35 KB per element, so one such card holds about 1.28 million elements.
+- The peak is not a spike: memory stays at this level during the solve and in later time
+  steps. At 300 x 300 with `-keep_matrix` (peak 27.5 GB, i.e. the fixed pattern costs
+  1.7 GB): about 2.8 GB while the matrix is created, about 9.6 GB around the first
+  Jacobian assembly, 27.5 GB two seconds later, once the preconditioner is set up. It
+  drops by 5.5 GB between time steps, while the libCEED objects are re-created. So
+  roughly 5.5 GB are libCEED's, 4 GB the matrix and its COO maps, and 18 GB (two thirds)
+  the preconditioner: the Galerkin coarse operators and GAMG.
+- 400 x 400 fails in `PCSetUp_GAMG()` (`MatAXPY()` in `MatCreateGraph_Simple_AIJ()`), a
+  small allocation made after the Galerkin products.
+- PETSc 3.26.2 computes `MatPtAP()` of `aijcusparse` matrices as two cuSPARSE products
+  (`A P`, then `P^T (A P)`, `MatProductSymbolic_ABC_Basic()`), with cuSPARSE's default
+  SpGEMM algorithm, and keeps both work buffers of each product (`mmBuffer`,
+  `mmBuffer2` in `aijcusparse.cu`) to re-use them in later numeric products. `-info :mat`
+  prints their sizes ("Buffer sizes for type ...").
+- These buffers are half of the peak. At 200 x 200 x 10 (peak 13.0 GiB; fine matrix
+  800,000 rows and 40.3 million entries, i.e. 0.45 GiB):
+
+  | product | result | buffers |
+  |---|---|---|
+  | `A P`, finest level | 800,000 x 320,000, 31.7 million entries | 2.43 GiB |
+  | `P^T (A P)` | 320,000 x 320,000, 14.4 million | 1.48 GiB |
+  | `A P`, middle level | 320,000 x 160,000, 11.5 million | 0.85 GiB |
+  | `P^T (A P)` | 160,000 x 160,000, 5.8 million | 0.52 GiB |
+  | GAMG on the coarsest level (5 products) | | 1.6 GiB |
+
+  5.3 GiB for the two Galerkin operators (15 KB per element, ten times the size of the
+  matrices they produce) and 1.6 GiB for GAMG: 6.9 GiB of 13.0.
+- The log also shows a second GAMG hierarchy on the same matrix (160,000 -> 3,024 -> 469
+  -> 41 next to 160,000 -> 6,056 -> 950; 0.8 GiB of buffers): presumably GAMG is set up
+  twice in the first solve, before and after the block-size work-around of section 4.1.
+  Not confirmed; it would cost time in the first solve only.
+- Consequences. Tuning will not remove this: PETSc offers no other SpGEMM algorithm here,
+  and computing the products on the CPU (`-matptap_backend_cpu`) puts a one-core product
+  into every Newton step. Coarse operators assembled from the coarse grids (what PISM
+  does) need no products; the estimate is about 25 KB per element instead of 37, i.e.
+  1.45 times more elements per card (17 KB less for the products, 5 KB more for libCEED
+  data and COO maps of the coarse levels). Applying the finest level matrix-free
+  (Chebyshev/Jacobi needs the diagonal only) would remove the fine matrix, its COO maps
+  and the element matrices as well: roughly 12 KB per element, not tested.
+- Several GPUs: each rank has to use the same GPU in libCEED and PETSc. PETSc uses the
+  rank modulo the number of GPUs; the mini-app now appends `:device_id=` to the libCEED
+  resource accordingly (`ceed_setup()`), unless the resource has one. Not tested yet.
+- Creating the matrix (`MatSetPreallocationCOO()`) takes 12 s at 300 x 300, on the host:
+  a one-time cost with `-fixed_matrix`.
+
 ## 7. Open questions
 
 - On the GPU: several GPUs (section 6.5 has one GPU shared by several ranks); whether
