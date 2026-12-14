@@ -1,9 +1,6 @@
 # DRAFT for https://gitlab.com/petsc/petsc/-/issues — not submitted
 
-The failure was seen in the application on GPUs (2026-12-14); the cause below comes from
-the application's output and from the source (v3.26.2). The standalone reproducer
-(`petsc-pbjacobi-block-size.c`) was run on CPUs only: run it on the GPU before filing
-and replace the "NOT RUN YET" paragraph.
+The reproducer shows the problem on the GPU (2026-12-14); its output is below.
 
 **Title:** PCPBJACOBI with MPIAIJCUSPARSE: the diagonal block has block size 1, PCSetUp_PBJacobi_CUDA() reads past the end of the inverse block diagonal (SEGV or wrong preconditioner)
 
@@ -98,9 +95,9 @@ So there are two problems:
    (and the same for `b->B`); `MatMPIAIJSetPreallocation_MPIAIJCUSPARSE()` and
    `MatSetPreallocationCOO_MPIAIJCUSPARSE()` call
    `MatMPIAIJCUSPARSE_CUPM_t::SetPreallocation()` and `...::SetPreallocationCOO()`
-   instead. I did not read these (and do not know if this is where the block size is
-   lost): the first line of the reproducer's output says whether it is lost at creation
-   or later.
+   instead. I did not read these, but the reproducer shows that the block size is
+   missing right after `DMCreateMatrix()`, i.e. it is lost when the matrix is
+   preallocated and not during assembly.
 2. `PCSetUp_PBJacobi_Host()` trusts that the two block sizes agree. A check (or taking
    the block size from the matrix that computed the inverse) would turn memory
    corruption into an error message. PCPBJACOBI on the host has the same problem if the
@@ -139,23 +136,38 @@ solve:           CONVERGED_RTOL, 71 iterations, max |x - 1| = 2.62404e-10
 
 and 140 iterations with `-pc_type jacobi`.
 
-On GPUs: NOT RUN YET. Expected if the analysis above is right: 71 iterations on 1 rank;
-on 2 ranks "diagonal block: seqaijcusparse, block size 1", 140 iterations with
-`-pc_type jacobi`, 71 iterations with `-fix_block_size`, and a crash or a wrong
-iteration count in the last command.
+On GPUs (PETSc 3.26.2 with CUDA 13, Open MPI, NVIDIA L40S), the last five commands:
+
+```
+#### 1 rank
+DMCreateMatrix:  A: seqaijcusparse, block size 4; diagonal block: seqaijcusparse, block size 4 (min), 4 (max)
+assembled:       A: seqaijcusparse, block size 4; diagonal block: seqaijcusparse, block size 4 (min), 4 (max)
+solve:           CONVERGED_RTOL, 71 iterations, max |x - 1| = 2.62403e-10
+#### 2 ranks, -no_solve
+DMCreateMatrix:  A: mpiaijcusparse, block size 4; diagonal block: seqaijcusparse, block size 1 (min), 1 (max)
+assembled:       A: mpiaijcusparse, block size 4; diagonal block: seqaijcusparse, block size 1 (min), 1 (max)
+#### 2 ranks, -pc_type jacobi
+solve:           CONVERGED_RTOL, 140 iterations, max |x - 1| = 3.12009e-10
+#### 2 ranks, -fix_block_size
+solve:           CONVERGED_RTOL, 71 iterations, max |x - 1| = 2.62405e-10
+#### 2 ranks
+[0]PETSC ERROR: Caught signal number 11 SEGV: Segmentation Violation, probably memory access out of range
+```
+
+(the lines about block sizes are the same in the last four runs). So the diagonal block
+has block size 1 from the start, PCPBJACOBI crashes, and setting the block size of the
+diagonal block by hand makes it work.
 
 ## Workarounds
 
-- Possibly `MatSetBlockSize()` on the matrix returned by `MatGetDiagonalBlock()` (this
-  is what `-fix_block_size` tests; not tried on a GPU yet).
+- `MatSetBlockSize()` on the matrix returned by `MatGetDiagonalBlock()`
+  (`-fix_block_size` of the reproducer).
 - The application uses its own point-block Jacobi (the inverse blocks stored as a
   block-diagonal AIJCUSPARSE matrix and applied using `MatMult()`), which takes the
   block size from the parallel matrix.
 
 ## Before filing
 
-- Run the reproducer on the GPU (commands above) and replace the "NOT RUN YET"
-  paragraph with its output.
 - Read `MatMPIAIJCUSPARSE_CUPM_t::SetPreallocation()` and `SetPreallocationCOO()` to see
   if block sizes of the two sequential matrices are set there.
 - Search the PETSc issues and merge requests for `PCSetUp_PBJacobi_CUDA`, `pbjacobi`

@@ -1,10 +1,7 @@
 # DRAFT for https://gitlab.com/petsc/petsc/-/issues — not submitted
 
-NOT READY: the cause is not known, and the standalone reproducer
-(`petsc-ptap-two-gpus.c`) has not been run on GPUs. It builds the same kind of matrix
-and interpolation as the application, but nothing shows yet that it fails the way the
-application does. Run it on two GPUs first (commands in `README.md`); if it does not
-fail, this report has to be rewritten around the application.
+The reproducer shows the problem on two GPUs (2026-12-14); its output is below. The
+cause is not known.
 
 **Title:** MPIAIJCUSPARSE: MatPtAP() fails with CUSPARSE_STATUS_INSUFFICIENT_RESOURCES on 2 ranks (2 GPUs) while most of the GPU memory is free
 
@@ -101,8 +98,35 @@ P: mpimaij, 800000 x 320000, block size 2
 C = P^T A P: mpiaij, 320000 x 320000, block size 2, 14400000 entries, Frobenius norm 6.4494612654e+04
 ```
 
-On GPUs: NOT RUN YET. Expected if the reproducer captures the problem: the second
-command prints the same numbers, the third one fails with the error above.
+On GPUs (PETSc 3.26.2 with CUDA 13, Open MPI, two NVIDIA L40S): 2 ranks at 200 x 200
+work, 1 rank at 300 x 300 works (`mpiexec -n 1`, the same options), 2 ranks at
+300 x 300 fail:
+
+```
+#### 2 ranks, -m 200
+grid: 10 x 200 x 200 nodes (periodic), coarsening factor 3, 2 MPI rank(s)
+A: mpiaijcusparse, 800000 x 800000, block size 2, 40320000 entries, Frobenius norm 5.3898051913e+04
+P: mpiaijcusparse, 800000 x 320000, block size 2, 1280000 entries, Frobenius norm 7.6594168621e+02
+C = P^T A P: mpiaijcusparse, 320000 x 320000, block size 2, 14400000 entries, Frobenius norm 6.4494612654e+04
+#### 1 rank, -m 300
+grid: 10 x 300 x 300 nodes (periodic), coarsening factor 3, 1 MPI rank(s)
+A: seqaijcusparse, 1800000 x 1800000, block size 2, 90720000 entries, Frobenius norm 8.0847077869e+04
+P: seqaijcusparse, 1800000 x 720000, block size 1, 2880000 entries, Frobenius norm 1.1489125293e+03
+C = P^T A P: seqaijcusparse, 720000 x 720000, block size 1, 32400000 entries, Frobenius norm 9.6741918985e+04
+#### 2 ranks, -m 300
+grid: 10 x 300 x 300 nodes (periodic), coarsening factor 3, 2 MPI rank(s)
+A: mpiaijcusparse, 1800000 x 1800000, block size 2, 90720000 entries, Frobenius norm 8.0847077869e+04
+P: mpiaijcusparse, 1800000 x 720000, block size 2, 2880000 entries, Frobenius norm 1.1489125293e+03
+[0]PETSC ERROR: GPU error
+[0]PETSC ERROR: cuSPARSE errorcode 11 (CUSPARSE_STATUS_INSUFFICIENT_RESOURCES) : insufficient resources
+[0]PETSC ERROR: #1 MatProductSymbolic_SeqAIJCUSPARSE_SeqAIJCUSPARSE() at .../src/mat/impls/aij/seq/seqcusparse/aijcusparse.cu:2217
+[0]PETSC ERROR: #2 MatProductSymbolic_MPIAIJBACKEND() at .../src/mat/impls/aij/mpi/mpiaij.c:7419
+[0]PETSC ERROR: #3 MatProductSymbolic() at .../src/mat/interface/matproduct.c:837
+[0]PETSC ERROR: #4 MatPtAP() at .../src/mat/interface/matrix.c:10614
+[0]PETSC ERROR: #5 main() at petsc-ptap-two-gpus.c:126
+```
+
+(The block size 1 of `P` and `C` on one rank is the subject of another report.)
 
 ## Workaround
 
@@ -112,8 +136,8 @@ coarse grids instead of using Galerkin products.
 
 ## Before filing
 
-- Run the reproducer on two GPUs and replace the "NOT RUN YET" paragraph with its
-  output, including a run with `-info :mat` (buffer sizes) and `-n 1` at the same size.
+- Optional, to narrow it down: a failing run with `-info :mat` (buffer sizes of the
+  products that succeed), `-periodic 0`, and sizes between 200 and 300.
 - Check the two source lines named above against the v3.26.2 tag.
 - Search the PETSc issues for `CUSPARSE_STATUS_INSUFFICIENT_RESOURCES` and
   `MatProductSymbolic_MPIAIJBACKEND` (not done yet).

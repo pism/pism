@@ -852,7 +852,9 @@ Chebyshev/Jacobi (4 iterations), `-fixed_matrix -keep_solver`; peak of `nvidia-s
   `P_loc^T (A_off P_oth)`; the second `cusparseSpGEMM_compute()`, `aijcusparse.cu:2217`),
   on both ranks, with 11 GB or less of 46 GB in use on each card. Not understood.
   `-matptap_backend_pothbind` is accepted and does not help. A draft of a report is in
-  `upstream/` (`petsc-5`), with a reproducer that has not been run on GPUs.
+  `upstream/` (`petsc-5`), with a reproducer (one `MatPtAP()` of a constant-coefficient
+  matrix with this sparsity pattern) that fails in the same way: 2 ranks at 300 x 300
+  fail, 1 rank at 300 x 300 and 2 ranks at 200 x 200 work.
 - So Galerkin coarse operators computed by PETSc on GPUs limit this solver twice: memory
   on one card, a failure on several. Coarse operators assembled from the coarse grids
   avoid both.
@@ -1209,8 +1211,7 @@ libCEED's CPU assembly is slower than hand-written loops.
 
 ### 7.7 Not done
 
-- A run of the new smoother (`pbjacobi_spmv`) on a GPU, and timings on GPUs (section
-  7.8).
+- Timings on GPUs (section 7.8).
 - Ice margins, Dirichlet boundaries, real geometries.
 - A comparison of `-ssa` to PISM's SSAFEM on the same problem. (The SSA mode is checked by
   the slab and by the manufactured solution.)
@@ -1240,7 +1241,8 @@ existed then, with PETSc's `pbjacobi` as the default smoother): **75 of 86 pass*
   PCPBJACOBI takes the inverse blocks from that matrix (reciprocals of diagonal entries,
   one per row) and the block size from the parallel matrix (4), and copies four times
   more values to the GPU than there are. A draft of a report and a reproducer are in
-  `upstream/` (`petsc-4`).
+  `upstream/` (`petsc-4`); the reproducer shows the crash on the GPU, and that the
+  block size is missing right after `DMCreateMatrix()`.
 - Remedy: `pbjacobi_spmv` (`src/pbjacobi.cc`), a PC that takes the block size from the
   parallel matrix, inverts the diagonal blocks on the host (once per Jacobian) and
   stores the result as a block-diagonal matrix of the type of the Jacobian. Applying it
@@ -1248,8 +1250,11 @@ existed then, with PETSc's `pbjacobi` as the default smoother): **75 of 86 pass*
   reproduces PETSc's `pbjacobi`: the same iteration counts as the only preconditioner
   (227 on 1, 2 and 4 ranks for ISMIP-HOM A at 80 km) and as the smoother of GAMG (72),
   solutions equal to round-off (4 `molho.smoothers.*` tests, 1 rank).
-  **Not run on a GPU yet.** GAMG's coarse levels are covered, too: the smoother is used
-  on all levels, and PETSc's would meet the same block size problem there.
+  GAMG's coarse levels are covered, too: the smoother is used on all levels, and
+  PETSc's would meet the same block size problem there.
+- With this smoother as the default **all 90 tests pass on the GPUs** (same machine and
+  build options, 2026-12-14; 357 s), including the 11 that failed and the 4 comparisons
+  of the two smoothers on 1 rank.
 - No timings yet.
 
 ## 8. Open questions

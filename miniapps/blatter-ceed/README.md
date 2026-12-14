@@ -315,9 +315,10 @@ Limits:
   default allows about `1e-3` m/year of sliding in A and B.
 - Geometric multigrid (`-molho_pc_type mg`) needs Galerkin coarse operators (set
   automatically): residuals and Jacobians are implemented on the finest grid only.
-- GPUs (section 7.8 of the notes): operator checks and all solves on 1 rank pass. Solves
-  on 2 ranks failed because of a problem in PETSc's point-block Jacobi with GPU matrices;
-  its replacement (`pbjacobi_spmv`, the default smoother) has not been run on a GPU yet.
+- GPUs (section 7.8 of the notes): all tests pass (operator checks on 1, 2 and 4 ranks,
+  solves on 1 and 2). PETSc's
+  point-block Jacobi fails with GPU matrices on several ranks, which is why the default
+  smoother is `pbjacobi_spmv`. No timings yet.
 
 See section 7 of [PORTING_NOTES.md](PORTING_NOTES.md) for verification results and for the
 comparison to Blatter.
