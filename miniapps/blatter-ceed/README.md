@@ -18,6 +18,10 @@ synthetic marine ice sheet (`-problem marine`) with a grounding line, an ice she
 calving front, which needs PISM's 100-point quadrature at grounding lines and on
 partially submerged faces.
 
+A second executable (`molho`) solves the MOLHO stress balance, a depth-integrated model
+with two 2D velocity fields that sits between the SSA and Blatter, on the same horizontal
+grid and with the same two assembly paths: see [MOLHO](#molho) below.
+
 See [PORTING_NOTES.md](PORTING_NOTES.md) for what was learned and what a port of the solver
 *inside* PISM would need.
 
@@ -26,8 +30,9 @@ See [PORTING_NOTES.md](PORTING_NOTES.md) for what was learned and what a port of
 ```bash
 cmake -S . -B build
 cmake --build build -j
-ctest --test-dir build -j 6            # all 359 tests: about 6 minutes
-ctest --test-dir build -j 6 -LE long   # skip solves of 3D problems: about 4 minutes
+ctest --test-dir build -j 6            # all 545 tests: about 2 minutes on a 12-core laptop
+ctest --test-dir build -j 6 -LE long   # skip solves of 3D problems
+ctest --test-dir build -j 6 -R molho   # the MOLHO solver only (102 tests, 15 seconds)
 ```
 
 PETSc (3.21 or newer, real double precision scalars) and libCEED are found using
@@ -260,11 +265,67 @@ both`, set automatically); with `-bp_pc_mg_galerkin none` it assembles coarse op
 the coarse grids, too (`ceed_level()` in `src/ceed/setup.cc`; `PORTING_NOTES.md`, section
 6.9).
 
+## MOLHO
+
+`molho` solves the "mono-layer higher-order" stress balance in the form used by
+[GLIDE](https://github.com/glide-ism/glide): the horizontal velocity is
+`U + U_d * phi(zeta)` with a fixed vertical profile `phi` and two unknown 2D fields, the
+depth-averaged velocity `U` and the "deformational" velocity `U_d` (the basal velocity is
+`U - U_d`, the surface velocity is `U + U_d / (n + 1)`). The equation for `U` is the SSA
+with a basal velocity of `U - U_d`; with `U_d = 0` it *is* the SSA (`-ssa`). Equations are
+in the header of `src/ceed/qfunctions/molho-common.h`.
+
+This is an implementation of GLIDE's equations, not a port of its code (GLIDE uses finite
+differences on a staggered grid and CUDA kernels): Q1 elements with 2x2 Gaussian
+quadrature as in PISM's SSAFEM, flow and sliding laws shared with the Blatter solver, a
+2D `DMDA` with four unknowns per node.
+
+```bash
+# ISMIP-HOM experiment C, L = 10 km (the options file of the Blatter solver; -Mz is ignored)
+./build/molho -options_file tests/reference/ismip-hom-c-010.opts -assembly ceed -molho_snes_monitor
+
+# the same with the SSA
+./build/molho -options_file tests/reference/ismip-hom-c-010.opts -ssa
+
+# compare libCEED and native residuals and Jacobians (no solve)
+./build/molho -options_file tests/molho/manufactured.opts -verify_only
+
+# MOLHO and the SSA versus Blatter: surface velocities, ISMIP-HOM A-D, L = 5 ... 160 km
+python scripts/molho-vs-blatter.py build --np 4
+```
+
+| Option | Meaning |
+|---|---|
+| `-problem` | `ismip_hom_a` ... `ismip_hom_d`, `slab` (an inclined slab; exact solution), `manufactured` (a manufactured solution; periodic) |
+| `-assembly`, `-ceed`, `-jacobian_mf`, `-picard`, `-verify`, `-verify_only` | as for `blatter` |
+| `-ssa` | set the deformational velocity to zero: the SSA |
+| `-beta_max` | ISMIP-HOM: upper limit of basal resistance, Pa a/m (default: `1e8`; see below) |
+| `-max_error` | fail if the error relative to the exact solution (maximum norm) exceeds this |
+| `-o file` | save the solution (PETSc binary, natural ordering, shape `(My, Mx, 4)`: `u`, `v`, `u_d`, `v_d`) |
+| `-molho_...` | solver options. Default preconditioner: algebraic multigrid (GAMG) with point-block Jacobi smoothing |
+| `-slab_slope`, `-slab_thickness`, `-slab_beta` | the slab: surface slope (degrees), thickness (m), basal resistance (Pa a/m) |
+
+Limits:
+
+- No ice margins: all elements have to be icy (no ice-free areas, no calving fronts) and
+  there are no Dirichlet boundaries. All problems are periodic.
+- A frozen bed is approximated: the basal velocity is the difference of two unknowns, so a
+  basal resistance of `1e16` Pa a/m (ISMIP-HOM A and B as set up by PISM) puts round-off
+  errors of the size of the driving stress into the residual. `-beta_max` limits it; the
+  default allows about `1e-3` m/year of sliding in A and B.
+- Geometric multigrid (`-molho_pc_type mg`) needs Galerkin coarse operators (set
+  automatically): residuals and Jacobians are implemented on the finest grid only.
+- Not run on a GPU yet.
+
+See section 7 of [PORTING_NOTES.md](PORTING_NOTES.md) for verification results and for the
+comparison to Blatter.
+
 ## Layout
 
 ```
 src/
   main.cc                   options, SNES solve, -verify, error norms, output
+  compare.cc                differences of vectors and matrices (used by -verify)
   blatter.hh                Config, Problem, declarations of everything below
   grid.cc                   DMDA setup, node types, vertical multigrid hierarchy
   problems.cc               ISMIP-HOM and the five verification tests
@@ -278,6 +339,16 @@ src/
     qfunctions/setup.h      quadrature data: weights, inverse Jacobians, normals
     qfunctions/blatter.h    residual and Jacobian: volume and basal sliding
     qfunctions/loads.h      driving stress, ocean pressure, manufactured loads
+    qfunctions/molho-common.h   MOLHO: equations, fluxes and their linearization (both paths)
+    qfunctions/molho.h      MOLHO: QFunctions
+  molho/
+    main.cc                 options, SNES solve, -verify, error norms, output
+    molho.hh                MolhoProblem, MolhoApp, declarations of everything below
+    grid.cc                 2D DMDA (4 unknowns per node), nodal inputs
+    problems.cc             ISMIP-HOM (using problems.cc above), slab, manufactured solution
+    native.cc               element loops (Q1 quadrilaterals, written like PISM's SSAFEM)
+    ceed.cc                 libCEED: restriction, operators, residual, Jacobian (matrix-free, COO)
+    qfunctions.c            compiles MOLHO QFunctions
 scripts/
   make_reference.py         runs PISM (Python bindings) to create tests/reference/*
   compare.py                compares a saved solution to a reference
@@ -285,10 +356,12 @@ scripts/
   bench.sh                  time residual and Jacobian evaluations (native, libCEED on CPU and GPU)
   solve-bench.sh            complete solves with two solver setups and GPU-capable smoothers: iterations and timings
   cpu-gpu-compare.sh        time steps with PISM's assembly and libCEED on CPU cores and with libCEED on a GPU: a table
+  molho-vs-blatter.py       MOLHO and the SSA versus Blatter: ISMIP-HOM A-D, a table
 tests/
   CMakeLists.txt            the test matrix
   run_test.py               test driver
   reference/                PISM's solutions (.npz) and matching mini-app options (.opts)
+  molho/                    MOLHO: tests (names start with "molho."), test driver, cases
 ```
 
 ## Reference data

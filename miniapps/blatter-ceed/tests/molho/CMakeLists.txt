@@ -1,0 +1,144 @@
+# Tests of the MOLHO solver (all names start with "molho.").
+#
+#   ctest --test-dir build -j 6 -R molho     # about half a minute
+#
+#   molho.verify.*  libCEED versus native at the operator level: residuals, Jacobians
+#                   (Newton and Picard, assembled and matrix-free), symmetry of the
+#                   Jacobian, Jacobians versus finite differences
+#   molho.slab.*    an inclined slab: the solution is the SIA (the SSA with -ssa) to round-off
+#   molho.rate.*    convergence rate, manufactured solution (of the SSA with -ssa)
+#   molho.pair.*    libCEED versus native: solutions and iteration counts, same solver options
+#
+# Uses BLATTER_CEED_BACKENDS and BLATTER_TEST_OPTIONS (see ../CMakeLists.txt). On a GPU add
+# "-molho_dm_vec_type;cuda;-molho_dm_mat_type;aijcusparse" to BLATTER_TEST_OPTIONS.
+
+set(molho_cases ${CMAKE_CURRENT_SOURCE_DIR})
+
+set(run_molho_test ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_test.py
+  --exe $<TARGET_FILE:molho>
+  --mpiexec ${MPIEXEC_EXECUTABLE}
+  --np-flag=${MPIEXEC_NUMPROC_FLAG})
+
+set(molho_lu -molho_ksp_type preonly -molho_pc_type lu)
+# algebraic multigrid (the default preconditioner) with a tight tolerance
+set(molho_gamg -molho_ksp_rtol 1e-10)
+# geometric multigrid with Galerkin coarse operators
+set(molho_mg -molho_ksp_rtol 1e-10 -molho_pc_type mg -molho_pc_mg_levels 3)
+
+# options file of a case: ISMIP-HOM experiments use the files of the Blatter solver
+function(molho_options_file case result)
+  if(case MATCHES "^ismip-hom")
+    set(${result} ${reference}/${case}.opts PARENT_SCOPE)
+  else()
+    set(${result} ${molho_cases}/${case}.opts PARENT_SCOPE)
+  endif()
+endfunction()
+
+# run the solver directly: the exit status is the result
+function(molho name np case)
+  molho_options_file(${case} file)
+  blatter_test(molho:${name} ${np}
+    ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${np}
+    $<TARGET_FILE:molho> -options_file ${file} ${ARGN})
+endfunction()
+
+# pair, rate: see run_test.py
+function(molho_run command name np case)
+  molho_options_file(${case} file)
+  blatter_test(molho:${command}:${name} ${np} ${run_molho_test} --np ${np} ${command} ${file} ${ARGN})
+endfunction()
+
+### Operators
+
+set(molho_all ismip-hom-a-080 ismip-hom-b-010 ismip-hom-c-010 ismip-hom-d-080 slab manufactured)
+
+foreach(case ${molho_all})
+  foreach(np 1 2 4)
+    molho(verify:${case}:np${np} ${np} ${case} -verify_only -ceed ${default_backend})
+    # the deformational velocity is prescribed
+    molho(verify:${case}:ssa:np${np} ${np} ${case} -verify_only -ceed ${default_backend} -ssa)
+  endforeach()
+endforeach()
+
+foreach(backend ${other_backends})
+  foreach(case ismip-hom-c-010 manufactured)
+    foreach(np 1 2)
+      molho(verify:${case}:${backend}:np${np} ${np} ${case} -verify_only -ceed ${backend})
+    endforeach()
+  endforeach()
+endforeach()
+
+# sliding laws (see the comment in ../CMakeLists.txt)
+foreach(law plastic pseudo_plastic regularized_coulomb)
+  foreach(backend ${BLATTER_CEED_BACKENDS})
+    molho(verify:${law}:${backend} 2 ismip-hom-c-010 -verify_only -ceed ${backend}
+      -sliding_law ${law} -sliding_q 0.25 -sliding_u_threshold 3.17e-6)
+  endforeach()
+endforeach()
+
+### Exact solution: an inclined slab
+
+foreach(assembly native ceed)
+  foreach(np 1 2)
+    molho(slab:${assembly}:np${np} ${np} slab
+      -assembly ${assembly} -ceed ${default_backend} -molho_snes_rtol 1e-10 -max_error 1e-6)
+    molho(slab:ssa:${assembly}:np${np} ${np} slab
+      -assembly ${assembly} -ceed ${default_backend} -molho_snes_rtol 1e-10 -max_error 1e-6 -ssa)
+  endforeach()
+endforeach()
+
+### Convergence rates: a manufactured solution
+
+foreach(assembly native ceed)
+  molho_run(rate ${assembly} 1 manufactured --
+    -assembly ${assembly} -ceed ${default_backend} ${molho_lu})
+  molho_run(rate ssa:${assembly} 1 manufactured --
+    -assembly ${assembly} -ceed ${default_backend} ${molho_lu} -ssa)
+endforeach()
+
+### libCEED versus native
+
+foreach(case ${molho_all})
+  molho_run(pair ${case}:lu 1 ${case} -- -ceed ${default_backend} ${molho_lu})
+  # KSP iteration counts can differ: matrices are equal only up to round-off, and a
+  # residual norm close to the tolerance can end up on either side of it
+  foreach(np 1 2)
+    molho_run(pair ${case}:gamg:np${np} ${np} ${case} --ksp-slack 2 --
+      -ceed ${default_backend} ${molho_gamg})
+  endforeach()
+endforeach()
+
+foreach(backend ${other_backends})
+  molho_run(pair ismip-hom-c-010:lu:${backend} 1 ismip-hom-c-010 -- -ceed ${backend} ${molho_lu})
+endforeach()
+
+# the SSA
+molho_run(pair ismip-hom-c-010:ssa:lu 1 ismip-hom-c-010 -- -ceed ${default_backend} ${molho_lu} -ssa)
+molho_run(pair ismip-hom-c-010:ssa:gamg:np2 2 ismip-hom-c-010 --ksp-slack 2 --
+  -ceed ${default_backend} ${molho_gamg} -ssa)
+
+# matrix-free Jacobian (libCEED), assembled preconditioner
+foreach(np 1 2)
+  molho_run(pair ismip-hom-c-010:mf:np${np} ${np} ismip-hom-c-010 --ksp-slack 2 --
+    -ceed ${default_backend} ${molho_gamg} -jacobian_mf)
+endforeach()
+
+# geometric multigrid (Galerkin coarse operators); needs a grid that can be coarsened
+foreach(np 1 2)
+  molho_run(pair manufactured:mg:np${np} ${np} manufactured --ksp-slack 2 --
+    -ceed ${default_backend} ${molho_mg})
+endforeach()
+
+# Picard iteration (linear convergence; full steps: see ../CMakeLists.txt)
+molho_run(pair ismip-hom-c-010:picard 1 ismip-hom-c-010 --tolerance 1e-7 --
+  -ceed ${default_backend} ${molho_lu} -picard -molho_snes_rtol 1e-8 -molho_snes_linesearch_type basic)
+
+# Sliding laws.
+molho_run(pair regularized_coulomb 1 ismip-hom-c-010 -- -ceed ${default_backend} ${molho_lu}
+  -sliding_law regularized_coulomb -sliding_q 0.25 -sliding_u_threshold 3.17e-6)
+# Plastic: the yield stress is 20 kPa * (1 + sin(..) sin(..)) and the driving stress is
+# about 16 kPa, so the base slides in a part of the domain and is stuck elsewhere. The
+# looser tolerance: the residual norm stops decreasing at about 3e-10 of the initial one
+# (round-off: the basal velocity is a difference of two unknowns).
+molho_run(pair plastic 1 ismip-hom-c-010 --tolerance 1e-6 -- -ceed ${default_backend} ${molho_lu}
+  -sliding_law plastic -sliding_u_threshold 6.34e-7 -molho_snes_rtol 1e-8)

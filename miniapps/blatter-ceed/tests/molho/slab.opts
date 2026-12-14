@@ -1,0 +1,9 @@
+-problem slab
+-Mx 16
+-My 12
+-dx 1000
+-dy 1500
+-H_min 0.0
+-sliding_law pseudo_plastic
+-sliding_q 1.0
+-sliding_u_threshold 1.0

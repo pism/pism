@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Test driver of the MOLHO solver (used by CTest; see CMakeLists.txt).
+
+  run_test.py [common options] pair OPTIONS_FILE [-- solver options]
+  run_test.py [common options] rate OPTIONS_FILE [-- solver options]
+
+pair:  run a case with "-assembly native" and "-assembly ceed" using the same solver
+       options. Solutions have to agree and iteration counts have to be the same.
+
+rate:  solve a problem with a known solution on the grid described by the options file
+       and on the grid with half the grid spacing, then check the convergence rate.
+
+Needs NumPy only.
+"""
+
+import argparse
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
+from compare import read_petsc_vec  # noqa: E402
+
+# tight tolerances: we compare solutions of the discrete problem, so it has to be solved
+# "exactly"
+TIGHT = ["-molho_snes_rtol", "1e-10", "-molho_snes_stol", "0", "-molho_snes_atol", "1e-30",
+         "-molho_snes_max_it", "300"]
+
+
+class Result:
+    "Output of one run"
+
+    def __init__(self, stdout, solution):
+        m = re.search(r"MOLHO solver: (\w+)\. SNES: (\d+), KSP: (\d+)", stdout)
+        if m is None:
+            raise RuntimeError("cannot find the solver report in the output")
+        self.reason, self.snes, self.ksp = m.group(1), int(m.group(2)), int(m.group(3))
+
+        m = re.search(r"errors \(max norm\): depth-averaged: (\S+) m/s, deformational: (\S+) m/s", stdout)
+        self.errors = None if m is None else (float(m.group(1)), float(m.group(2)))
+
+        # natural ordering: (My, Mx, 4); the shape does not matter here
+        self.solution = read_petsc_vec(solution)
+
+
+def read_options(filename):
+    "Read an options file (one '-name value' per line)."
+    result = {}
+    with open(filename) as f:
+        for line in f:
+            words = line.split()
+            if words:
+                result[words[0]] = words[1] if len(words) > 1 else ""
+    return result
+
+
+def run(args, options):
+    "Run the solver, return a Result."
+    with tempfile.TemporaryDirectory() as tmp:
+        output = os.path.join(tmp, "solution.bin")
+        cmd = []
+        if args.mpiexec:
+            cmd += [args.mpiexec, args.np_flag, str(args.np)]
+        cmd += [args.exe, "-options_file", args.options_file] + TIGHT + list(options) + ["-o", output]
+
+        print("+ " + " ".join(cmd), flush=True)
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        print(p.stdout, flush=True)
+        if p.returncode != 0:
+            print("FAILED: exit status {}".format(p.returncode))
+            sys.exit(1)
+
+        return Result(p.stdout, output)
+
+
+def check(ok, message):
+    print("{}: {}".format(message, "ok" if ok else "FAILED"), flush=True)
+    return ok
+
+
+def pair(args, options):
+    native = run(args, ["-assembly", "native"] + options)
+    ceed = run(args, ["-assembly", "ceed"] + options)
+
+    ok = check(native.reason.startswith("CONVERGED"), "native solver: {}".format(native.reason))
+    ok &= check(ceed.reason.startswith("CONVERGED"), "libCEED solver: {}".format(ceed.reason))
+
+    ok &= check(native.snes == ceed.snes, "SNES iterations: native {}, libCEED {}".format(native.snes, ceed.snes))
+    ok &= check(abs(native.ksp - ceed.ksp) <= args.ksp_slack,
+                "KSP iterations: native {}, libCEED {} (allowed difference: {})".format(
+                    native.ksp, ceed.ksp, args.ksp_slack))
+
+    d = np.abs(ceed.solution - native.solution).max() / np.abs(native.solution).max()
+    ok &= check(d <= args.tolerance,
+                "max |libCEED - native| / max |native| = {:.3e} (tolerance {:.1e})".format(d, args.tolerance))
+    return ok
+
+
+def rate(args, options):
+    grid = read_options(args.options_file)
+    Mx, My, dx, dy = int(grid["-Mx"]), int(grid["-My"]), float(grid["-dx"]), float(grid["-dy"])
+
+    errors = []
+    for k in (1, 2):
+        refined = ["-Mx", str(k * Mx), "-My", str(k * My), "-dx", repr(dx / k), "-dy", repr(dy / k)]
+        result = run(args, options + refined)
+        if not check(result.reason.startswith("CONVERGED"), "solver: {}".format(result.reason)):
+            return False
+        if result.errors is None:
+            return check(False, "the problem has an exact solution")
+        errors.append(result.errors)
+
+    ok = True
+    checked = 0
+    for k, name in enumerate(["depth-averaged", "deformational"]):
+        e0, e1 = errors[0][k], errors[1][k]
+        # zero if a field is prescribed (-ssa)
+        if e0 == 0.0 and e1 == 0.0:
+            continue
+        r = math.log(e0 / e1) / math.log(2.0)
+        checked += 1
+        ok &= check(r >= args.min_rate,
+                    "convergence rate ({}): {:.3f} (errors {:.4e}, {:.4e}; Mx = {}, {}; required: {})".format(
+                        name, r, e0, e1, Mx, 2 * Mx, args.min_rate))
+    ok &= check(checked > 0, "at least one field has a non-zero error")
+    return ok
+
+
+if __name__ == "__main__":
+    argv = sys.argv[1:]
+    options = []
+    if "--" in argv:
+        k = argv.index("--")
+        argv, options = argv[:k], argv[k + 1:]
+
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--exe", required=True, help="the molho executable")
+    parser.add_argument("--mpiexec", default="", help="mpiexec (run without it if empty)")
+    parser.add_argument("--np-flag", default="-n")
+    parser.add_argument("--np", type=int, default=1, help="number of MPI processes")
+    parser.add_argument("--tolerance", type=float, default=1e-9, help="tolerance for solutions (pair)")
+    parser.add_argument("--ksp-slack", type=int, default=0, help="allowed difference of KSP iteration counts (pair)")
+    parser.add_argument("--min-rate", type=float, default=1.9, help="required convergence rate (rate)")
+    parser.add_argument("command", choices=["pair", "rate"])
+    parser.add_argument("options_file")
+    args = parser.parse_args(argv)
+
+    success = {"pair": pair, "rate": rate}[args.command](args, options)
+    sys.exit(0 if success else 1)

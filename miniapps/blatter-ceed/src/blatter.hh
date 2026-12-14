@@ -261,6 +261,12 @@ private:
   PetscScalar ***m_array;
 };
 
+/* compare.cc */
+//! Relative difference of two matrices (Frobenius norm) using rows selected by `rows`.
+PetscErrorCode matrix_difference(Mat A, Mat B, Vec rows, PetscReal *result);
+//! Relative difference of two vectors using entries selected by `rows`. Modifies `a`.
+PetscErrorCode vector_difference(Vec a, Vec b, Vec rows, Vec work, PetscReal *result);
+
 /* native/residual.cc, native/jacobian.cc: element loops lifted from PISM */
 PetscErrorCode native_function(DMDALocalInfo *info, const Vector2d ***x, Vector2d ***f, BlatterApp *app);
 PetscErrorCode native_jacobian(DMDALocalInfo *info, const Vector2d ***x, Mat A, Mat J, BlatterApp *app);

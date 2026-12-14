@@ -1371,14 +1371,33 @@ static bool is_gpu_resource(const std::string &resource) {
   return resource.rfind("/gpu", 0) == 0;
 }
 
+/*! Initialize libCEED using the GPU PETSc uses on this rank (if `resource` is a GPU one). */
+PetscErrorCode ceed_init(const char *resource, Ceed *ceed) {
+  PetscFunctionBeginUser;
+
+  PetscCheck(sizeof(CeedScalar) == sizeof(PetscScalar), PETSC_COMM_WORLD, PETSC_ERR_SUP,
+             "CeedScalar and PetscScalar have to be the same type");
+
+  // With several GPUs each rank has to use the same GPU in libCEED and in PETSc:
+  // libCEED uses device 0 unless told otherwise.
+  std::string r = resource;
+  if (is_gpu_resource(r) and r.find("device_id") == std::string::npos) {
+    PetscInt id = -1;
+    PetscCall(petsc_gpu_id(&id));
+    if (id >= 0) {
+      r += ":device_id=" + std::to_string(id);
+    }
+  }
+  PetscCheck(CeedInit(r.c_str(), ceed) == CEED_ERROR_SUCCESS, PETSC_COMM_SELF, PETSC_ERR_LIB,
+             "failed to initialize libCEED with the resource %s", r.c_str());
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 static PetscErrorCode setup_data(BlatterApp *app);
 static PetscErrorCode destroy_data(CeedData *d);
 
 PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
   PetscFunctionBeginUser;
-
-  PetscCheck(sizeof(CeedScalar) == sizeof(PetscScalar), app->comm, PETSC_ERR_SUP,
-             "CeedScalar and PetscScalar have to be the same type");
 
   CeedData *d = new CeedData;
   app->ceed   = d;
@@ -1392,18 +1411,7 @@ PetscErrorCode ceed_setup(BlatterApp *app, const char *resource) {
     d->ceed    = saved_ceed;
     saved_ceed = nullptr;
   } else {
-    // With several GPUs each rank has to use the same GPU in libCEED and in PETSc:
-    // libCEED uses device 0 unless told otherwise.
-    std::string r = resource;
-    if (is_gpu_resource(r) and r.find("device_id") == std::string::npos) {
-      PetscInt id = -1;
-      PetscCall(petsc_gpu_id(&id));
-      if (id >= 0) {
-        r += ":device_id=" + std::to_string(id);
-      }
-    }
-    PetscCheck(CeedInit(r.c_str(), &d->ceed) == CEED_ERROR_SUCCESS, PETSC_COMM_SELF, PETSC_ERR_LIB,
-               "failed to initialize libCEED with the resource %s", r.c_str());
+    PetscCall(ceed_init(resource, &d->ceed));
   }
 
   PetscCall(setup_data(app));

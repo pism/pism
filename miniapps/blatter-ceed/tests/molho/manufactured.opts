@@ -1,0 +1,9 @@
+-problem manufactured
+-Mx 32
+-My 32
+-dx 1562.5
+-dy 1250.0
+-H_min 0.0
+-sliding_law pseudo_plastic
+-sliding_q 0.5
+-sliding_u_threshold 3.168876464081849e-06

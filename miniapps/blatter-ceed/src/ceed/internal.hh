@@ -164,6 +164,7 @@ inline CeedMemType ceed_mem_type(PetscMemType mem_type) {
 }
 
 /* setup.cc */
+PetscErrorCode ceed_init(const char *resource, Ceed *ceed);
 PetscErrorCode ceed_apply(CeedData *data, CeedOperator op, Vec X_local, Vec Y_local);
 PetscErrorCode ceed_apply_bc(BlatterApp *app, Vec X, Vec X_local);
 /*! Get libCEED data for the grid `da` of a multigrid level, creating them if necessary.

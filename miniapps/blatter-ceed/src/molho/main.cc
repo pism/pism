@@ -1,0 +1,468 @@
+/* Copyright (C) 2026 PISM Authors
+ *
+ * This file is part of PISM.
+ *
+ * PISM is free software; you can redistribute it and/or modify it under the
+ * terms of the GNU General Public License as published by the Free Software
+ * Foundation; either version 3 of the License, or (at your option) any later
+ * version.
+ *
+ * PISM is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ * FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with PISM; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ */
+
+static const char help[] =
+    "Standalone MOLHO stress balance solver: a depth-integrated, shear-resolving model with\n"
+    "two 2D velocity fields (the form used by GLIDE), discretized with Q1 elements.\n\n"
+    "Runs ISMIP-HOM experiments A-D, an inclined slab and a manufactured solution using either\n"
+    "element loops (-assembly native) or libCEED operators (-assembly ceed).\n\n"
+    "Options:\n"
+    "  -problem <name>     ismip_hom_{a,b,c,d}, slab, manufactured\n"
+    "  -assembly <type>    native (default) or ceed\n"
+    "  -ceed <resource>    libCEED resource, e.g. /cpu/self or /gpu/cuda (default: /cpu/self)\n"
+    "  -jacobian_mf        (ceed) apply the Jacobian matrix-free; the assembled matrix is used\n"
+    "                      to build the preconditioner\n"
+    "  -picard             use the Picard linearization instead of Newton's method\n"
+    "  -ssa                set the deformational velocity to zero: this is the SSA\n"
+    "  -beta_max <value>   (ISMIP-HOM) upper limit of the basal resistance, Pa a/m (default: 1e8)\n"
+    "  -verify             compare native and libCEED residuals and Jacobians at a random state\n"
+    "  -verify_only        stop after -verify (no solve)\n"
+    "  -max_error <value>  fail if the error relative to the exact solution exceeds this\n"
+    "  -o <file>           save the solution (PETSc binary Vec, natural ordering: My x Mx x 4)\n"
+    "  -molho_...          solver options\n"
+    "Grid and physical parameters are the ones of the Blatter mini-app (see\n"
+    "config_from_options() in grid.cc); -Mz and -coarsening_factor are ignored.\n\n";
+
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+
+#include <petscviewer.h>
+
+#include "molho/molho.hh"
+
+namespace {
+
+/*! Evaluate the native residual outside of SNES. */
+PetscErrorCode native_residual(MolhoApp *app, Vec X, Vec F) {
+  PetscFunctionBeginUser;
+  DMDALocalInfo info;
+  Vec           X_local;
+
+  PetscCall(DMDAGetLocalInfo(app->da, &info));
+  PetscCall(DMGetLocalVector(app->da, &X_local));
+  PetscCall(DMGlobalToLocal(app->da, X, INSERT_VALUES, X_local));
+
+  const MolhoField **x;
+  MolhoField       **f;
+  PetscCall(DMDAVecGetArrayRead(app->da, X_local, &x));
+  PetscCall(DMDAVecGetArray(app->da, F, &f));
+  PetscCall(molho_native_function(&info, x, f, app));
+  PetscCall(DMDAVecRestoreArray(app->da, F, &f));
+  PetscCall(DMDAVecRestoreArrayRead(app->da, X_local, &x));
+  PetscCall(DMRestoreLocalVector(app->da, &X_local));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Assemble the native Jacobian outside of SNES. */
+PetscErrorCode native_matrix(MolhoApp *app, Vec X, Mat J) {
+  PetscFunctionBeginUser;
+  DMDALocalInfo info;
+  Vec           X_local;
+
+  PetscCall(DMDAGetLocalInfo(app->da, &info));
+  PetscCall(DMGetLocalVector(app->da, &X_local));
+  PetscCall(DMGlobalToLocal(app->da, X, INSERT_VALUES, X_local));
+
+  const MolhoField **x;
+  PetscCall(DMDAVecGetArrayRead(app->da, X_local, &x));
+  PetscCall(molho_native_jacobian(&info, x, J, J, app));
+  PetscCall(DMDAVecRestoreArrayRead(app->da, X_local, &x));
+  PetscCall(DMRestoreLocalVector(app->da, &X_local));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*!
+ * Compare libCEED operators to the native code: residuals and Jacobians (Newton and
+ * Picard; assembled and matrix-free) evaluated at the same state, and each Jacobian to
+ * finite differences of its residual. (See verify_operators() in main.cc.)
+ */
+PetscErrorCode verify_operators(MolhoApp *app, PetscReal tolerance, PetscBool *success) {
+  PetscFunctionBeginUser;
+
+  // A state to linearize at: a random perturbation of a uniform flow.
+  PetscReal scale = 100.0 / seconds_per_year;
+  PetscCall(PetscOptionsGetReal(NULL, NULL, "-verify_scale", &scale, NULL));
+
+  Vec free = app->mask, prescribed = app->not_mask;
+
+  Vec X, dX, F_native, F_ceed, Y1, Y2, work;
+  PetscCall(DMCreateGlobalVector(app->da, &X));
+  PetscCall(VecDuplicate(X, &work));
+  PetscCall(VecDuplicate(X, &dX));
+  PetscCall(VecDuplicate(X, &F_native));
+  PetscCall(VecDuplicate(X, &F_ceed));
+  PetscCall(VecDuplicate(X, &Y1));
+  PetscCall(VecDuplicate(X, &Y2));
+
+  PetscRandom random;
+  PetscCall(PetscRandomCreate(app->comm, &random));
+  PetscCall(PetscRandomSetInterval(random, -1.0, 1.0));
+  PetscCall(PetscRandomSetSeed(random, 2026));
+  PetscCall(PetscRandomSeed(random));
+  PetscCall(VecSetRandom(X, random));
+  PetscCall(VecShift(X, 1.5));
+  PetscCall(VecScale(X, scale));
+  PetscCall(VecSetRandom(dX, random));
+  PetscCall(VecScale(dX, scale));
+  PetscCall(PetscRandomDestroy(&random));
+
+  *success = PETSC_TRUE;
+  // finite differences are less accurate than comparisons of two implementations
+  const PetscReal fd_tolerance = 1e-6;
+  auto report = [&](const char *what, PetscReal value, PetscReal tol) {
+    bool ok = value <= tol; // false for NaN
+    if (not ok) {
+      *success = PETSC_FALSE;
+    }
+    return PetscPrintf(app->comm, "verify: %-50s %10.3e %s\n", what, (double)value, ok ? "ok" : "FAILED");
+  };
+
+  // residuals
+  {
+    PetscReal difference;
+    PetscCall(native_residual(app, X, F_native));
+    PetscCall(molho_ceed_function(NULL, X, F_ceed, app));
+    PetscCall(VecCopy(F_ceed, Y1));
+    PetscCall(vector_difference(Y1, F_native, free, work, &difference));
+    PetscCall(report("residual, |ceed - native| / |native|", difference, tolerance));
+    PetscCall(vector_difference(F_ceed, F_native, prescribed, work, &difference));
+    PetscCall(report("residual at prescribed nodes", difference, tolerance));
+  }
+
+  // Jacobians
+  bool use_picard = app->use_picard;
+  for (int picard = 0; picard < 2; ++picard) {
+    app->use_picard = (picard == 1);
+
+    Mat J_native, A_ceed, J_ceed;
+    PetscCall(DMCreateMatrix(app->da, &J_native));
+    PetscCall(native_matrix(app, X, J_native));
+
+    PetscCall(molho_ceed_create_matrices(app, PETSC_TRUE, &A_ceed, &J_ceed));
+    PetscCall(molho_ceed_jacobian(NULL, X, A_ceed, J_ceed, app));
+
+    PetscReal difference;
+    PetscCall(matrix_difference(J_native, J_ceed, free, &difference));
+    PetscCall(report(picard ? "Picard matrix, |ceed - native| / |native|" : "Jacobian, |ceed - native| / |native|",
+                     difference, tolerance));
+    PetscCall(matrix_difference(J_native, J_ceed, prescribed, &difference));
+    PetscCall(report(picard ? "Picard matrix at prescribed nodes" : "Jacobian at prescribed nodes", difference,
+                     tolerance));
+
+    // symmetry: the equations come from a functional
+    if (picard == 0) {
+      Mat       T, S;
+      PetscReal norm, norm_J;
+      PetscCall(MatTranspose(J_native, MAT_INITIAL_MATRIX, &T));
+      PetscCall(MatAXPY(T, -1.0, J_native, DIFFERENT_NONZERO_PATTERN));
+      PetscCall(MatDiagonalScale(T, free, NULL));
+      PetscCall(MatNorm(T, NORM_FROBENIUS, &norm));
+      PetscCall(MatDuplicate(J_native, MAT_COPY_VALUES, &S));
+      PetscCall(MatDiagonalScale(S, free, NULL));
+      PetscCall(MatNorm(S, NORM_FROBENIUS, &norm_J));
+      PetscCall(MatDestroy(&T));
+      PetscCall(MatDestroy(&S));
+      PetscCall(report("Jacobian, |J - J^T| / |J|", norm / norm_J, tolerance));
+    }
+
+    // matrix-free action versus the assembled matrix
+    {
+      PetscCall(MatMult(A_ceed, dX, Y1));
+      PetscCall(MatMult(J_ceed, dX, Y2));
+      PetscCall(VecCopy(Y1, F_ceed));
+      PetscCall(vector_difference(F_ceed, Y2, free, work, &difference));
+      PetscCall(report(picard ? "Picard matrix, |matrix-free - assembled|" : "Jacobian, |matrix-free - assembled|",
+                       difference, tolerance));
+      PetscCall(vector_difference(Y1, Y2, prescribed, work, &difference));
+      PetscCall(report(picard ? "Picard matrix, matrix-free at prescribed nodes" :
+                                "Jacobian, matrix-free at prescribed nodes",
+                       difference, tolerance));
+    }
+
+    // consistency of the residual and its Jacobian: a centered finite difference of the
+    // residual in a random direction
+    if (picard == 0) {
+      const PetscReal h = 1e-6;
+      for (int ceed = 0; ceed < 2; ++ceed) {
+        PetscCall(VecWAXPY(work, h, dX, X));
+        PetscCall(ceed ? molho_ceed_function(NULL, work, Y1, app) : native_residual(app, work, Y1));
+        PetscCall(VecWAXPY(work, -h, dX, X));
+        PetscCall(ceed ? molho_ceed_function(NULL, work, Y2, app) : native_residual(app, work, Y2));
+        PetscCall(VecAXPY(Y1, -1.0, Y2));
+        PetscCall(VecScale(Y1, 1.0 / (2.0 * h)));
+        PetscCall(MatMult(ceed ? J_ceed : J_native, dX, Y2));
+        PetscCall(vector_difference(Y1, Y2, free, work, &difference));
+        PetscCall(report(ceed ? "Jacobian vs finite differences (ceed)" : "Jacobian vs finite differences (native)",
+                         difference, fd_tolerance));
+      }
+    }
+
+    PetscCall(MatDestroy(&J_native));
+    PetscCall(MatDestroy(&A_ceed));
+    PetscCall(MatDestroy(&J_ceed));
+  }
+  app->use_picard = use_picard;
+
+  PetscCall(VecDestroy(&X));
+  PetscCall(VecDestroy(&work));
+  PetscCall(VecDestroy(&dX));
+  PetscCall(VecDestroy(&F_native));
+  PetscCall(VecDestroy(&F_ceed));
+  PetscCall(VecDestroy(&Y1));
+  PetscCall(VecDestroy(&Y2));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Report the size of the solution and (if available) the error. */
+PetscErrorCode report_solution(MolhoApp *app, Vec X, PetscReal max_error, PetscBool *success) {
+  PetscFunctionBeginUser;
+
+  const Config &c = app->config;
+  const double  n = c.glen_n;
+
+  DMDALocalInfo info;
+  PetscCall(DMDAGetLocalInfo(app->da, &info));
+
+  const MolhoField **x;
+  PetscCall(DMDAVecGetArrayRead(app->da, X, &x));
+
+  // maximum speeds: depth-averaged, deformational, surface, basal; maximum errors of the
+  // depth-averaged and of the deformational velocity; the same two for the exact solution
+  enum { MEAN = 0, DEFORMATIONAL, SURFACE, BASE, ERROR_MEAN, ERROR_DEFORMATIONAL, EXACT_MEAN, EXACT_DEFORMATIONAL, N };
+  PetscReal local[N] = {}, global[N];
+  for (PetscInt j = info.ys; j < info.ys + info.ym; j++) {
+    for (PetscInt i = info.xs; i < info.xs + info.xm; i++) {
+      const MolhoField &q = x[j][i];
+
+      local[MEAN]          = std::max(local[MEAN], std::hypot(q.u, q.v));
+      local[DEFORMATIONAL] = std::max(local[DEFORMATIONAL], std::hypot(q.ud, q.vd));
+      local[SURFACE]       = std::max(local[SURFACE], std::hypot(q.u + q.ud / (n + 1.0), q.v + q.vd / (n + 1.0)));
+      local[BASE]          = std::max(local[BASE], std::hypot(q.u - q.ud, q.v - q.vd));
+
+      if (app->problem->has_exact) {
+        double e[4];
+        app->problem->exact(c.x_min + i * c.dx, c.y_min + j * c.dy, e);
+
+        local[ERROR_MEAN] = std::max(local[ERROR_MEAN], std::max(std::fabs(q.u - e[0]), std::fabs(q.v - e[1])));
+        local[ERROR_DEFORMATIONAL] =
+            std::max(local[ERROR_DEFORMATIONAL], std::max(std::fabs(q.ud - e[2]), std::fabs(q.vd - e[3])));
+        local[EXACT_MEAN]          = std::max(local[EXACT_MEAN], std::max(std::fabs(e[0]), std::fabs(e[1])));
+        local[EXACT_DEFORMATIONAL] = std::max(local[EXACT_DEFORMATIONAL], std::max(std::fabs(e[2]), std::fabs(e[3])));
+      }
+    }
+  }
+  PetscCall(DMDAVecRestoreArrayRead(app->da, X, &x));
+
+  PetscCallMPI(MPI_Allreduce(local, global, N, MPIU_REAL, MPIU_MAX, app->comm));
+
+  PetscCall(PetscPrintf(app->comm,
+                        "max speed (m/year): depth-averaged %1.10e, deformational %1.10e, surface %1.10e, base %1.10e\n",
+                        (double)(global[MEAN] * seconds_per_year), (double)(global[DEFORMATIONAL] * seconds_per_year),
+                        (double)(global[SURFACE] * seconds_per_year), (double)(global[BASE] * seconds_per_year)));
+  if (app->problem->has_exact) {
+    PetscReal relative[2] = { global[ERROR_MEAN] / global[EXACT_MEAN],
+                              app->ssa ? 0.0 : global[ERROR_DEFORMATIONAL] / global[EXACT_DEFORMATIONAL] };
+    PetscCall(PetscPrintf(app->comm, "errors (max norm): depth-averaged: %1.16e m/s, deformational: %1.16e m/s\n",
+                          (double)global[ERROR_MEAN], (double)global[ERROR_DEFORMATIONAL]));
+    PetscCall(PetscPrintf(app->comm, "relative errors: depth-averaged: %1.3e, deformational: %1.3e\n",
+                          (double)relative[0], (double)relative[1]));
+    if (max_error > 0.0) {
+      bool ok = relative[0] <= max_error and relative[1] <= max_error; // false for NaN
+      PetscCall(PetscPrintf(app->comm, "relative errors do not exceed %1.3e: %s\n", (double)max_error,
+                            ok ? "ok" : "FAILED"));
+      if (not ok) {
+        *success = PETSC_FALSE;
+      }
+    }
+  }
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Save the solution to a file using the "natural" ordering: an array with the shape
+ *  (My, Mx, 4).
+ */
+PetscErrorCode save_solution(MolhoApp *app, Vec X, const char *filename) {
+  PetscFunctionBeginUser;
+  Vec         natural;
+  PetscViewer viewer;
+  PetscCall(DMDACreateNaturalVector(app->da, &natural));
+  PetscCall(DMDAGlobalToNaturalBegin(app->da, X, INSERT_VALUES, natural));
+  PetscCall(DMDAGlobalToNaturalEnd(app->da, X, INSERT_VALUES, natural));
+  PetscCall(PetscViewerBinaryOpen(app->comm, filename, FILE_MODE_WRITE, &viewer));
+  PetscCall(VecView(natural, viewer));
+  PetscCall(PetscViewerDestroy(&viewer));
+  PetscCall(VecDestroy(&natural));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode run(PetscBool *success) {
+  PetscFunctionBeginUser;
+
+  const char *prefix = "molho_";
+
+  MolhoApp app;
+  app.comm = PETSC_COMM_WORLD;
+
+  char problem_name[256] = "ismip_hom_a", assembly[64] = "native", resource[PETSC_MAX_PATH_LEN] = "/cpu/self",
+       output[PETSC_MAX_PATH_LEN] = "";
+  PetscBool matrix_free = PETSC_FALSE, picard = PETSC_FALSE, ssa = PETSC_FALSE, verify = PETSC_FALSE,
+            verify_only = PETSC_FALSE, save = PETSC_FALSE;
+  PetscReal verify_tolerance = 1e-10, max_error = 0.0;
+
+  PetscCall(config_from_options(app.config));
+  PetscCall(PetscOptionsGetString(NULL, NULL, "-problem", problem_name, sizeof(problem_name), NULL));
+  PetscCall(PetscOptionsGetString(NULL, NULL, "-assembly", assembly, sizeof(assembly), NULL));
+  PetscCall(PetscOptionsGetString(NULL, NULL, "-ceed", resource, sizeof(resource), NULL));
+  PetscCall(PetscOptionsGetString(NULL, NULL, "-o", output, sizeof(output), &save));
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-jacobian_mf", &matrix_free, NULL));
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-picard", &picard, NULL));
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-ssa", &ssa, NULL));
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-verify", &verify, NULL));
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-verify_only", &verify_only, NULL));
+  PetscCall(PetscOptionsGetReal(NULL, NULL, "-verify_tolerance", &verify_tolerance, NULL));
+  PetscCall(PetscOptionsGetReal(NULL, NULL, "-max_error", &max_error, NULL));
+
+  if (verify_only) {
+    verify = PETSC_TRUE;
+  }
+
+  bool use_ceed = (strcmp(assembly, "ceed") == 0);
+  PetscCheck(use_ceed or strcmp(assembly, "native") == 0, app.comm, PETSC_ERR_ARG_WRONG,
+             "invalid -assembly %s (expected native or ceed)", assembly);
+
+  app.physics    = molho_physics(app.config);
+  app.use_picard = (picard == PETSC_TRUE);
+  app.ssa        = (ssa == PETSC_TRUE);
+  try {
+    app.problem = molho_create_problem(problem_name, app.config, app.physics, app.ssa);
+  } catch (std::exception &e) {
+    SETERRQ(app.comm, PETSC_ERR_ARG_WRONG, "%s", e.what());
+  }
+
+  PetscCall(PetscPrintf(app.comm, "MOLHO mini-app: %s, %s assembly%s\n", app.problem->name().c_str(), assembly,
+                        app.ssa ? ", SSA (no deformational velocity)" : ""));
+
+  PetscCall(molho_setup_grid(&app, prefix));
+  PetscCall(molho_init_parameters(&app));
+
+  *success = PETSC_TRUE;
+
+  if (use_ceed or verify) {
+    PetscCall(molho_ceed_setup(&app, resource));
+    PetscCall(molho_ceed_report(&app));
+  }
+
+  if (verify) {
+    PetscCall(verify_operators(&app, verify_tolerance, success));
+  }
+
+  if (not verify_only) {
+    Vec  X;
+    SNES snes;
+    Mat  A = NULL, J = NULL;
+
+    PetscCall(DMCreateGlobalVector(app.da, &X));
+    PetscCall(VecSet(X, 0.0));
+
+    PetscCall(SNESCreate(app.comm, &snes));
+    PetscCall(SNESSetOptionsPrefix(snes, prefix));
+    PetscCall(SNESSetDM(snes, app.da));
+
+    if (use_ceed) {
+      PetscCall(molho_ceed_create_matrices(&app, matrix_free, &A, &J));
+      PetscCall(SNESSetFunction(snes, NULL, molho_ceed_function, &app));
+      PetscCall(SNESSetJacobian(snes, A, J, molho_ceed_jacobian, &app));
+    } else {
+      PetscCall(DMDASNESSetFunctionLocal(app.da, INSERT_VALUES, (DMDASNESFunctionFn *)molho_native_function, &app));
+      PetscCall(DMDASNESSetJacobianLocal(app.da, (DMDASNESJacobianFn *)molho_native_jacobian, &app));
+    }
+
+    // Defaults: algebraic multigrid. There is no vertical direction to coarsen in, so
+    // the whole problem looks like the coarsest level of the Blatter solver's multigrid.
+    //
+    // Smoothers use point-block Jacobi (4x4 blocks) instead of Jacobi: basal resistance
+    // couples the two velocities at a node through beta * (U - U_d), and with a strong bed
+    // this coupling dominates the matrix. (ISMIP-HOM A: 72 instead of 5732 KSP iterations.)
+    //
+    // Geometric multigrid (-molho_pc_type mg) uses Galerkin coarse operators: residuals
+    // and Jacobians are implemented for the finest grid only.
+    {
+      KSP ksp;
+      PC  pc;
+      PetscCall(SNESGetKSP(snes, &ksp));
+      PetscCall(KSPGetPC(ksp, &pc));
+      PetscCall(PCSetType(pc, PCGAMG));
+
+      char      pc_type[64] = "";
+      PetscBool set         = PETSC_FALSE;
+      PetscCall(PetscOptionsGetString(NULL, prefix, "-pc_type", pc_type, sizeof(pc_type), NULL));
+      PetscCall(PetscOptionsHasName(NULL, prefix, "-pc_mg_galerkin", &set));
+      if (strcmp(pc_type, "mg") == 0 and not set) {
+        PetscCall(PetscOptionsSetValue(NULL, "-molho_pc_mg_galerkin", "both"));
+      }
+      PetscCall(PetscOptionsHasName(NULL, prefix, "-mg_levels_pc_type", &set));
+      if (not set) {
+        PetscCall(PetscOptionsSetValue(NULL, "-molho_mg_levels_pc_type", "pbjacobi"));
+      }
+    }
+    PetscCall(SNESSetFromOptions(snes));
+
+    PetscCall(SNESSolve(snes, NULL, X));
+
+    SNESConvergedReason reason;
+    PetscInt            snes_it, ksp_it;
+    PetscCall(SNESGetConvergedReason(snes, &reason));
+    PetscCall(SNESGetIterationNumber(snes, &snes_it));
+    PetscCall(SNESGetLinearSolveIterations(snes, &ksp_it));
+
+    PetscCall(PetscPrintf(app.comm, "MOLHO solver: %s. SNES: %d, KSP: %d\n", SNESConvergedReasons[reason],
+                          (int)snes_it, (int)ksp_it));
+    if (reason <= 0) {
+      *success = PETSC_FALSE;
+    }
+
+    PetscCall(report_solution(&app, X, max_error, success));
+
+    if (save) {
+      PetscCall(save_solution(&app, X, output));
+    }
+
+    PetscCall(SNESDestroy(&snes));
+    PetscCall(MatDestroy(&A));
+    PetscCall(MatDestroy(&J));
+    PetscCall(VecDestroy(&X));
+  }
+
+  PetscCall(molho_ceed_destroy(&app));
+  PetscCall(molho_destroy_grid(&app));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+} // end of the anonymous namespace
+
+int main(int argc, char **argv) {
+  PetscBool success = PETSC_FALSE;
+
+  PetscCall(PetscInitialize(&argc, &argv, NULL, help));
+  PetscCall(run(&success));
+  PetscCall(PetscFinalize());
+
+  return success ? 0 : 1;
+}

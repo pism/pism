@@ -21,7 +21,8 @@ Done and tested on CPUs (macOS/arm64, PETSc 3.26.2, MPICH, libCEED 1.1.2; backen
 | libCEED versus native: solutions, same solver options | 1e-9 or better; the same number of SNES iterations |
 | libCEED solutions versus PISM | same as the native path |
 
-All of this is in `ctest`: 359 tests, all passing. (On a heavily loaded machine a few
+All of this is in `ctest`: 443 tests of the Blatter solver (and 102 of the MOLHO solver,
+section 7), all passing. (On a heavily loaded machine a few
 parallel tests timed out or ended with an MPICH error in `MPI_Finalize` after printing
 correct results; they pass when rerun.)
 
@@ -988,7 +989,231 @@ default on CPUs and needs nothing new from PETSc:
   ranks or GPUs. Whether Eisenstat-Walker stalls like this from a *warm* start on some
   rank counts is not known (it did not on a glacier with 2 ranks, section 6.7).
 
-## 7. Open questions
+## 7. MOLHO: a depth-integrated model in the same framework
+
+`molho` (sources in `src/molho/`, QFunctions in `src/ceed/qfunctions/molho*.h`) solves the
+"mono-layer higher-order" stress balance in the form used by
+[GLIDE](https://github.com/glide-ism/glide). It was added to see what a model whose PDE
+resembles the SSA looks like next to the Blatter port. It is an implementation of GLIDE's
+equations with PISM's kind of discretization, not a port of GLIDE's code: GLIDE uses
+finite differences on a staggered grid, single precision CUDA kernels, a nonlinear
+multigrid solver coupled to the mass continuity equation, and no periodic boundaries.
+
+### 7.1 The model
+
+The horizontal velocity has a fixed vertical profile and two unknown 2D fields:
+
+    u(x, y, zeta) = U + U_d phi(zeta),  phi = (1 - (n + 2) zeta^(n + 1)) / (n + 1),
+
+where `zeta` is 0 at the surface and 1 at the base, `U` is the depth-averaged velocity
+and `U_d` is the "deformational" one. The basal velocity is `U_b = U - U_d` and the surface
+velocity is `U + U_d / (n + 1)`. In the weak form (signs and factors as in PISM's SSAFEM
+and Blatter code; `D(U)` is the SSA membrane operator, `eta` is one viscosity per column):
+
+    int eta H D(U) : grad(psi) + (beta U_b + rho g H grad(s)) psi                     = 0
+    int kappa_1 eta H D(U_d) : grad(psi) + (4 kappa_2 eta / H) U_d psi - beta U_b psi = 0
+
+    eta = (B / 2) (E^2 + eps)^((1 - n) / (2 n)),
+    E^2 = M(U) + kappa_1 M(U_d) + kappa_2 |U_d|^2 / H^2,
+    M(U) = u_x^2 + v_y^2 + u_x v_y + (u_y + v_x)^2 / 4.
+
+`kappa_1 = 1 / (2 n + 3)` is the average of `phi^2`; `kappa_2 = c S_1 / 4`, where
+`S_1 = (n + 2)^2 / (2 n + 1)` is the average of `(d phi / d zeta)^2` and
+`c = (2 n + 1) / (n + 2)^(2 n / (n + 1))`.
+
+- The first equation is the SSA with the basal velocity `U - U_d`. With `U_d = 0` it is
+  the SSA (`-ssa`).
+- These are the Euler-Lagrange equations of a functional, so the Jacobian is symmetric.
+  With a constant viscosity and `c = 1` they are the Galerkin projection of the Blatter
+  weak form onto velocities of this shape (without terms coming from slopes of the
+  vertical coordinate).
+- `c` makes the limit of no membrane stresses exact: the solution on an inclined slab is
+  the SIA (`u_d = 2 A tau_d^n H / (n + 2)`), for any `n`.
+- GLIDE's README writes the reaction term of the second equation as
+  `2 kappa_2 (eta / H) U_d`. Its code and the SIA limit both need `4 kappa_2` with the
+  viscosity defined as above; this is what is implemented here. (Not reported to GLIDE.)
+
+### 7.2 Implementation
+
+- A 2D `DMDA` with 4 unknowns per node (`u`, `v`, `u_d`, `v_d`), Q1 quadrilaterals, 2x2
+  Gaussian quadrature (as in SSAFEM). `blatter_viscosity()` and `blatter_sliding()`
+  (`qfunctions/common.h`) are shared with the Blatter solver.
+- Fluxes and their linearization are written once (`molho_residual()`, `molho_jacobian()`
+  in `qfunctions/molho-common.h`) and used by both paths: the native element loops
+  (`native.cc`) and QFunctions (`molho.h`). So a comparison of the two paths checks
+  everything *except* these formulas; they are checked by finite differences of the
+  residual, by the symmetry of the Jacobian and by the two exact solutions below.
+- libCEED: one restriction, one operator. The residual QFunction has two active inputs
+  and two active outputs on the same field (`CEED_EVAL_INTERP` for the terms multiplying
+  `psi`, `CEED_EVAL_GRAD` for the ones multiplying `grad(psi)`); the Blatter port needed
+  only one of them per operator. `CeedOperatorLinearAssemble()` handles the mix (all four
+  CPU backends).
+- The driving stress and the source term of the manufactured solution do not depend on the
+  solution: applied once into a load vector, as in the Blatter port.
+- No ice margins, no Dirichlet boundaries, periodic problems only. The mask vectors used
+  by the Blatter port for prescribed degrees of freedom are there, used by `-ssa` (which
+  pins `U_d = 0`).
+- Total: about 2700 lines (comments included) for the driver, both assembly paths and
+  three test problems.
+
+### 7.3 Verification
+
+All of this is in `ctest` (`ctest -R molho`: 102 tests, 15 seconds), on CPUs only.
+
+| Check | Result |
+|---|---|
+| libCEED versus native: residual, Jacobian (Newton and Picard), matrix-free versus assembled; 1, 2, 4 ranks; all four CPU backends; three sliding laws; with and without `-ssa` | `1e-10` relative or better (typically `2e-15`) |
+| Jacobian versus centered finite differences of the residual (both paths) | `2e-10` |
+| Symmetry of the Jacobian | `3e-17` |
+| Inclined slab: the solution is `u_b = tau_d / beta` plus the SIA | relative error `5e-9` (the viscosity regularization) |
+| Inclined slab, `-ssa`: `u = tau_d / beta` | `2e-16` |
+| Manufactured solution, grids from 16x16 to 128x128 | second order: see below |
+| libCEED versus native solutions, same solver options (LU, GAMG, geometric multigrid, matrix-free Jacobian, Picard) | `1e-9` or better; the same number of SNES iterations |
+
+The manufactured solution: smooth periodic velocities, ice thickness (800 to 1200 m) and
+yield stress, a flat surface, pseudo-plastic sliding with `q = 0.5`. The source term is
+computed from the strong form using forward-mode differentiation of fluxes written
+independently of the solver's code. Relative errors in the maximum norm:
+
+| Grid | `U` | `U_d` | `U`, `-ssa` |
+|---|---|---|---|
+| 16 x 16   | 9.54e-3 | 1.01e-2 | 1.20e-2 |
+| 32 x 32   | 2.41e-3 | 2.47e-3 | 3.02e-3 |
+| 64 x 64   | 6.03e-4 | 6.12e-4 | 7.55e-4 |
+| 128 x 128 | 1.51e-4 | 1.53e-4 | 1.89e-4 |
+
+With `-ssa` this is a manufactured solution of the SSA. (Its strain rates must not vanish
+anywhere: where they do the SSA viscosity has a sharp peak limited only by the
+regularization, and the error decays slower than `h^2` on grids of this size. The first
+version of this solution had such points.)
+
+### 7.4 MOLHO and the SSA versus Blatter
+
+`scripts/molho-vs-blatter.py` solves the ISMIP-HOM experiments with all three models on
+the same 41x41 horizontal grid (Blatter: 17 vertical levels) and compares surface
+velocities. Differences are relative to Blatter: `max |u - u_Blatter| / max |u_Blatter|`
+and the same with means.
+
+| Exp. | L, km | Blatter, m/year | MOLHO, m/year | SSA, m/year | MOLHO: max | mean | SSA: max | mean |
+|---|---|---|---|---|---|---|---|---|
+| A |   5 |  15.28 |  28.26 | 0.00 | 85%   | 63%   | 100% | 100% |
+| A |  10 |  24.57 |  39.10 | 0.00 | 59%   | 29%   | 100% | 100% |
+| A |  20 |  40.46 |  60.69 | 0.00 | 50%   | 19%   | 100% | 100% |
+| A |  40 |  64.84 |  87.71 | 0.00 | 35%   | 12%   | 100% | 100% |
+| A |  80 |  88.44 | 107.03 | 0.00 | 21%   | 6.5%  | 100% | 100% |
+| A | 160 | 104.33 | 115.67 | 0.00 | 11%   | 3.0%  | 100% | 100% |
+| B |   5 |  10.81 |  28.15 | 0.00 | 160%  | 126%  | 100% | 100% |
+| B |  10 |  23.51 |  42.61 | 0.00 | 81%   | 53%   | 100% | 100% |
+| B |  20 |  47.43 |  67.60 | 0.00 | 43%   | 23%   | 100% | 100% |
+| B |  40 |  73.88 |  92.88 | 0.00 | 26%   | 12%   | 100% | 100% |
+| B |  80 |  94.75 | 109.40 | 0.00 | 15%   | 7.2%  | 100% | 100% |
+| B | 160 | 107.68 | 116.51 | 0.00 | 8.2%  | 3.7%  | 100% | 100% |
+| C |   5 |  16.00 |  15.97 |  15.60 | 0.4% | 0.3% | 2.6% | 2.6% |
+| C |  10 |  16.37 |  16.46 |  15.80 | 1.0% | 0.4% | 3.5% | 3.3% |
+| C |  20 |  18.80 |  19.07 |  17.96 | 1.4% | 0.9% | 4.5% | 4.1% |
+| C |  40 |  28.61 |  28.99 |  27.56 | 1.3% | 0.8% | 4.3% | 4.1% |
+| C |  80 |  59.59 |  60.12 |  58.13 | 0.9% | 0.7% | 3.1% | 3.6% |
+| C | 160 | 138.98 | 139.75 | 136.81 | 0.6% | 0.5% | 2.1% | 2.9% |
+| D |   5 |  16.27 |  16.15 |  15.60 | 0.8% | 0.7% | 4.2% | 4.2% |
+| D |  10 |  16.78 |  16.86 |  15.89 | 1.0% | 0.5% | 5.6% | 5.5% |
+| D |  20 |  20.72 |  21.11 |  19.49 | 1.9% | 1.3% | 6.9% | 6.5% |
+| D |  40 |  40.46 |  41.06 |  38.79 | 1.5% | 1.2% | 5.4% | 5.9% |
+| D |  80 |  94.76 |  95.64 |  92.24 | 0.9% | 0.9% | 3.6% | 4.4% |
+| D | 160 | 225.97 | 227.29 | 222.19 | 0.6% | 0.6% | 2.2% | 3.0% |
+
+(The three speed columns are maxima of the surface speed. A and B: basal resistance is
+limited to `1e8` Pa a/m, see 7.5; the SSA has no vertical shear, so with a frozen bed it
+has nothing to say.)
+
+- **Sliding beds (C, D):** MOLHO is within 2% of Blatter at all wavelengths, 3 to 6 times
+  closer than the SSA.
+- **Frozen beds (A, B):** MOLHO is far off at short wavelengths and still 8 to 11% off (in
+  the maximum norm) at 160 km. It errs towards the SIA: at `L = 160` km the SIA gives 120
+  m/year at the thickest point of A, MOLHO 116, Blatter 104.
+- The second item comes from the *viscosity*, not from the vertical profile. With a linear
+  rheology (`-- -glen_n 1 -softness 1e-13`), where the viscosity is a constant, the same
+  comparison gives differences that drop by a factor of 3 with each doubling of `L`
+  (above 20 km) and are 50 times smaller at 160 km:
+
+  | Exp. | 5 km | 10 km | 20 km | 40 km | 80 km | 160 km |
+  |---|---|---|---|---|---|---|
+  | A, MOLHO: max | 30% | 15% | 5.7% | 1.8% | 0.6% | 0.2% |
+  | B, MOLHO: max | 47% | 18% | 5.5% | 1.6% | 0.5% | 0.2% |
+
+  A likely explanation (not tested): with `n = 3` and a frozen bed the real viscosity is
+  low near the bed, where shear is concentrated, and high near the surface, and membrane
+  stresses are carried by the stiff upper part of the column. One viscosity per column,
+  computed from a depth-averaged strain rate that is dominated by shear, makes the whole
+  column soft, so membrane stresses are underestimated. (As far as I remember, the MOLHO
+  of Dias dos Santos et al., 2022, in ISSM keeps a depth-dependent viscosity and
+  integrates it numerically. This was neither checked against the paper nor tried here.)
+- The linear case is also a check of this implementation against an independent one:
+  MOLHO with `n = 1` has to converge to Blatter as `H / L` goes to zero, and it does.
+
+No comparison to GLIDE's own output was made: it needs a CUDA GPU and none of its results
+are published in its repository.
+
+### 7.5 Things that needed care
+
+1. **The basal velocity is a difference of two unknowns.** With PISM's setup of ISMIP-HOM
+   A and B ("no slip" as `beta = 1e16` Pa a/m) round-off errors in `beta (U - U_d)` are
+   about `3e-4` of the driving stress and Newton's method cannot converge. `molho` limits
+   `beta` (`-beta_max`, `1e8` Pa a/m by default, i.e. `1e-3` m/year of sliding) and says so
+   in its first line of output. Using `(U_b, U_d)` as unknowns would avoid this (and would
+   make a Dirichlet condition `U_b = 0` possible); GLIDE's choice was kept so that
+   equations can be compared term by term.
+   The same effect sets a floor for the residual norm with a stuck plastic bed: about
+   `3e-10` of the initial norm in ISMIP-HOM C with a yield stress above the driving stress.
+2. **Smoothers have to treat the unknowns at a node together.** `beta (U - U_d)` couples
+   the two fields at each node, and with a strong bed this coupling dominates the matrix.
+   GAMG with its default Chebyshev/Jacobi smoother needs 5732 KSP iterations (8 Newton
+   steps, `ksp_rtol = 1e-10`) for ISMIP-HOM A at 80 km; with point-block Jacobi
+   (`-molho_mg_levels_pc_type pbjacobi`, now the default) it needs 72. SOR works, too
+   (71), but does not run on GPUs.
+3. **The scale of equations at prescribed degrees of freedom.** With `-ssa` half of the
+   unknowns are pinned. Writing those equations as `x - b = 0` puts ones on the diagonal
+   of a matrix whose other diagonal entries are about `1e16` (at zero velocity, with the
+   residual scaled by `rho g`). The matrix is still symmetric positive definite and LU
+   does not care, but eigenvalue estimates of the Chebyshev smoother were off by a factor
+   of 4 (9.5 instead of 2.4 on the finest level; presumably round-off in the Krylov
+   iteration used to compute them) and linear solves took thousands of iterations or
+   failed. The equations are now `s (x - b) = 0` with `s` set to
+   a typical stiffness (`MolhoApp::prescribed_scale`). The Blatter port has the same
+   ones on the diagonal at Dirichlet nodes and did not show this problem in any of its
+   tests; its residual is scaled differently, but the sizes of its matrix entries were
+   not compared to these.
+4. **C99 array types in QFunction headers.** `const CeedScalar (*u)[CEED_Q_VLA]` does not
+   compile as C++, so formulas shared with the native C++ code have to live in a header
+   without QFunctions (`molho-common.h`), as `common.h` does for the Blatter solver.
+
+### 7.6 Cost, for orientation
+
+ISMIP-HOM C on a 400x400 grid (640000 unknowns), 6 MPI ranks on the laptop of section
+6.1, zero initial guess, `-molho_snes_rtol 1e-6`, default solver (GMRES, GAMG): 9 Newton
+steps and 147 KSP iterations with either assembly path.
+
+| | native | libCEED (`/cpu/self/opt/blocked`) |
+|---|---|---|
+| total, s | 5.8 | 7.0 |
+| 9 Jacobians, s | 0.82 | 1.56 |
+| 12 residuals, s | 0.07 | 0.11 |
+| preconditioner setup, s | 1.4 | 1.4 |
+| linear solves (without the setup), s | 3.4 | 3.4 |
+
+As for the Blatter solver, the cost is in the linear solver, not in the assembly, and
+libCEED's CPU assembly is slower than hand-written loops.
+
+### 7.7 Not done
+
+- A run on a GPU. Nothing in the libCEED path is specific to CPUs (it follows the Blatter
+  port, including the two workarounds in the Jacobian assembly), but it has not been run.
+  GAMG with point-block Jacobi smoothing would also have to be checked there.
+- Ice margins, Dirichlet boundaries, real geometries.
+- A comparison of `-ssa` to PISM's SSAFEM on the same problem. (The SSA mode is checked by
+  the slab and by the manufactured solution.)
+- Coarse-grid operators assembled on coarse grids.
+
+## 8. Open questions
 
 - On the GPU: several GPUs (section 6.5 has one GPU shared by several ranks); whether
   the solver setup of section 6.3 holds up for real geometries; why libCEED's CPU

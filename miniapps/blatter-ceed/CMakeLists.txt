@@ -1,4 +1,5 @@
-# Standalone build of the Blatter mini-app. It needs MPI, PETSc and libCEED only (no PISM).
+# Standalone build of the Blatter mini-app (executables: blatter and molho). It needs MPI,
+# PETSc and libCEED only (no PISM).
 #
 #   cmake -S . -B build && cmake --build build && ctest --test-dir build
 #
@@ -28,11 +29,13 @@ pkg_check_modules(CEED REQUIRED IMPORTED_TARGET ceed>=0.12)
 set(CMAKE_BUILD_RPATH ${PETSC_LIBRARY_DIRS} ${CEED_LIBRARY_DIRS})
 set(CMAKE_INSTALL_RPATH ${PETSC_LIBRARY_DIRS} ${CEED_LIBRARY_DIRS})
 
-add_executable(blatter
-  src/main.cc
+# Everything except for the two drivers: the Blatter solver (native and libCEED assembly),
+# problem definitions, and the parts shared with the MOLHO solver.
+add_library(blatter_core STATIC
   src/grid.cc
   src/problems.cc
   src/manufactured_solutions.cc
+  src/compare.cc
   src/native/element.cc
   src/native/residual.cc
   src/native/jacobian.cc
@@ -40,16 +43,32 @@ add_executable(blatter
   src/ceed/mat.cc
   src/ceed/qfunctions.c
 )
+target_include_directories(blatter_core PUBLIC src src/ceed)
+target_link_libraries(blatter_core PUBLIC PkgConfig::PETSC PkgConfig::CEED MPI::MPI_CXX MPI::MPI_C)
 
-target_include_directories(blatter PRIVATE src src/ceed)
-target_link_libraries(blatter PRIVATE PkgConfig::PETSC PkgConfig::CEED MPI::MPI_CXX MPI::MPI_C)
+# The Blatter-Pattyn solver.
+add_executable(blatter src/main.cc)
 
-# libCEED's CUDA backends need the NVIDIA driver's libcuda.so.1. Linkers of toolchains with
-# their own sysroot (conda compilers, for example) cannot find it and then refuse to link
-# because of unresolved symbols *in libceed.so*. It is found at run time.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_link_options(blatter PRIVATE LINKER:--allow-shlib-undefined)
-endif()
+# The MOLHO solver: a 2D problem with four unknowns per node (see src/molho/).
+add_executable(molho
+  src/molho/main.cc
+  src/molho/grid.cc
+  src/molho/problems.cc
+  src/molho/native.cc
+  src/molho/ceed.cc
+  src/molho/qfunctions.c
+)
+
+foreach(target blatter molho)
+  target_link_libraries(${target} PRIVATE blatter_core)
+
+  # libCEED's CUDA backends need the NVIDIA driver's libcuda.so.1. Linkers of toolchains with
+  # their own sysroot (conda compilers, for example) cannot find it and then refuse to link
+  # because of unresolved symbols *in libceed.so*. It is found at run time.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(${target} PRIVATE LINKER:--allow-shlib-undefined)
+  endif()
+endforeach()
 
 enable_testing()
 add_subdirectory(tests)

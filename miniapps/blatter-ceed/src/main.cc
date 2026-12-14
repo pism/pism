@@ -96,44 +96,6 @@ static PetscErrorCode native_matrix(BlatterApp *app, Vec X, Mat J) {
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
-/*! Relative difference of two matrices in the Frobenius norm, using rows selected by
- *  `rows` (a vector of zeros and ones).
- *
- * Rows corresponding to prescribed degrees of freedom contain ones on the diagonal; they
- * are excluded so that they cannot hide differences in "interesting" rows, which are
- * many orders of magnitude smaller because of the scaling of the equations.
- */
-static PetscErrorCode matrix_difference(Mat A, Mat B, Vec rows, PetscReal *result) {
-  PetscFunctionBeginUser;
-  Mat       D, A_rows;
-  PetscReal norm_A, norm_D;
-  PetscCall(MatDuplicate(A, MAT_COPY_VALUES, &D));
-  PetscCall(MatSetOption(D, MAT_NEW_NONZERO_LOCATION_ERR, PETSC_FALSE));
-  PetscCall(MatAXPY(D, -1.0, B, DIFFERENT_NONZERO_PATTERN));
-  PetscCall(MatDiagonalScale(D, rows, NULL));
-  PetscCall(MatNorm(D, NORM_FROBENIUS, &norm_D));
-  PetscCall(MatDuplicate(A, MAT_COPY_VALUES, &A_rows));
-  PetscCall(MatDiagonalScale(A_rows, rows, NULL));
-  PetscCall(MatNorm(A_rows, NORM_FROBENIUS, &norm_A));
-  PetscCall(MatDestroy(&D));
-  PetscCall(MatDestroy(&A_rows));
-  *result = norm_A > 0.0 ? norm_D / norm_A : norm_D;
-  PetscFunctionReturn(PETSC_SUCCESS);
-}
-
-/*! Relative difference of two vectors using entries selected by `rows`. Modifies `a`. */
-static PetscErrorCode vector_difference(Vec a, Vec b, Vec rows, Vec work, PetscReal *result) {
-  PetscFunctionBeginUser;
-  PetscReal norm, difference;
-  PetscCall(VecPointwiseMult(work, b, rows));
-  PetscCall(VecNorm(work, NORM_2, &norm));
-  PetscCall(VecAXPY(a, -1.0, b));
-  PetscCall(VecPointwiseMult(a, a, rows));
-  PetscCall(VecNorm(a, NORM_2, &difference));
-  *result = norm > 0.0 ? difference / norm : difference;
-  PetscFunctionReturn(PETSC_SUCCESS);
-}
-
 /*!
  * Compare the libCEED port to the native code at the operator level: residuals and
  * Jacobians (Newton and Picard; assembled and matrix-free) evaluated at the same state.

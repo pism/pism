@@ -1,7 +1,7 @@
 # Tests of the Blatter mini-app.
 #
-#   ctest --test-dir build -j 6            # everything (about 6 minutes)
-#   ctest --test-dir build -j 6 -LE long   # skip solves of 3D problems (about 4 minutes)
+#   ctest --test-dir build -j 6            # everything (about 2 minutes on a 12-core laptop)
+#   ctest --test-dir build -j 6 -LE long   # skip solves of 3D problems
 #
 # Test names:
 #
@@ -307,3 +307,7 @@ foreach(assembly native ceed)
   run(rate halfar:${assembly}     1 halfar-17 halfar-33 ${options})
   run(rate vanderveen:${assembly} 1 vanderveen-41 vanderveen-81 ${options})
 endforeach()
+
+### The MOLHO solver
+
+add_subdirectory(molho)
