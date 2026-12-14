@@ -762,6 +762,30 @@ rtol 1e-3, Eisenstat-Walker), varying the smoother only:
   (a bootstrapped state with default till parameters), so this is not a tuned run; 2
   MPI ranks.
 
+The same test on Greenland (SeaRISE data, 10 km grid, 151 x 281 columns of which 15,900
+are icy; Mz = 10): restart from the end of a 100-year SIA+SSA run made by
+`examples/std-greenland/spinup.sh` (`g10km_hy_100a.nc`, pseudo-plastic sliding with
+q = 0.25), switch to the Blatter solver with the same physics options, 2 model years,
+85 solves, 4 MPI ranks, re-discretized coarse operators (PISM's default), tolerances as
+above:
+
+| | first solve (SNES / KSP) | 84 later solves | KSP per Newton step | retries | wall time |
+|---|---|---|---|---|---|
+| Richardson/SOR | 17 / 23 | 588 / 2412 | 4.1 | 0 | 728 s |
+| Chebyshev/Jacobi, 4 iterations | 15 / 28 | 589 / 3613 | 6.1 | 0 | 964 s |
+| Chebyshev/Jacobi, 2 iterations | 17 / 74 | 587 / 7041 | 12.0 | 0 | 2286 s |
+
+- The number of Newton steps does not depend on the smoother; no solve needed the retry
+  logic. Chebyshev/Jacobi x 4 needs 1.5 times the linear iterations of SOR (1.1 on the
+  glacier), Chebyshev/Jacobi x 2 needs 2.9 times (1.5 on the glacier). So the 2-iteration
+  variant, the fastest one on ISMIP-HOM C on a GPU, is not attractive here.
+- The first solve is not a cold start: PISM uses the SSA velocity in the input file as
+  the initial guess, so Eisenstat-Walker stays on.
+- Later solves are harder than on the glacier: 3 to 20 Newton steps (7 on average) and
+  4 linear iterations per Newton step with SOR, instead of about 1.
+- Caveats: this state has marine-terminating margins but almost no floating ice (5
+  floating cells), so ice shelves remain untested; 10 km is coarse; one rank count.
+
 ### 6.8 Memory on the GPU
 
 One NVIDIA L40S (46 GB), ISMIP-HOM C, one rank, the "production" solver with
@@ -941,7 +965,28 @@ default on CPUs and needs nothing new from PETSc:
   assembly on CPU cores gives exactly the same counts (1 rank: 10 / 11, 2 ranks:
   17 / 20). With 2 ranks the residual norm stalls near 6e-3 for 7 steps (steps 10 to
   16), each with a linear solve that stops after 1 or 2 iterations (Eisenstat-Walker
-  tolerances). Not investigated further.
+  tolerances).
+- The stall is an artifact of the benchmark: a solve from zero velocity with the
+  tolerances PISM uses for later time steps. PISM's assembly, CPU cores, 400 x 400 x 10,
+  1 km spacing (SNES / KSP):
+
+  | | 1 rank | 2 ranks | 4 ranks | 8 ranks |
+  |---|---|---|---|---|
+  | Eisenstat-Walker, Chebyshev/Jacobi x 4 | 10 / 11 | 17 / 20 | 14 / 17 | 10 / 12 |
+  | Eisenstat-Walker, SOR | 10 / 11 | 17 / 20 | | |
+  | Eisenstat-Walker, SNES rtol 1e-6 | 11 / 15 | 16 / 21 | | |
+  | KSP rtol 1e-8 | | 9 / 75 | | |
+  | KSP rtol 1e-5 (PISM's first solve) | 9 / 45 | 9 / 44 | 9 / 45 | |
+
+  During the stall each linear solve reduces the linear residual 4 to 17 times in 1 or
+  2 iterations and the full Newton step is accepted, but the nonlinear residual drops
+  by a few percent only; the step that ends it is a half step chosen by the line
+  search. One rank does not stall even with a tighter SNES tolerance; accurate linear
+  solves remove the stall; the smoother does not matter. With the tolerances PISM uses
+  when the initial guess is zero the counts do not depend on the number of ranks. So:
+  use `TOL="-bp_snes_rtol 1e-3 -bp_ksp_rtol 1e-5"` for cold-start benchmarks on several
+  ranks or GPUs. Whether Eisenstat-Walker stalls like this from a *warm* start on some
+  rank counts is not known (it did not on a glacier with 2 ranks, section 6.7).
 
 ## 7. Open questions
 
