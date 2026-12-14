@@ -214,6 +214,7 @@ smoothers (`CONFIGS`: `sor`, `cheb2`, `cheb4`); see the comment at the top of th
 | `PETSc is configured with GPU support, but your MPI is not GPU-aware` | `-use_gpu_aware_mpi 0` on the command line, in `PETSC_OPTIONS` or in `BLATTER_TEST_OPTIONS` (tests) |
 | `cudaErrorUnsupportedPtxVersion` (222), e.g. in `MatSetValuesCOO()` | a CUDA toolkit newer than the driver: pin `cuda-version` (step 2) and set `CUDA_TARGETS` (step 3) |
 | `-verify_only` with `/gpu/cuda/ref`: Jacobians differ by a relative 1.0 | libCEED's kernels failed to load without an error message: `CUDA_TARGETS` (step 3) |
+| a run hangs in the setup of GAMG (`cusparseSpGEMM_compute()` in a stack trace) | uninitialized memory in PETSc 3.26.2's `MatPtAP()` for GPU matrices (PETSc issue #2018): `export MALLOC_PERTURB_=255` (with Open MPI: `mpiexec -x MALLOC_PERTURB_`); see `PORTING_NOTES.md`, section 7.8 |
 | `cudaErrorMemoryAllocation` in a factorization | a direct (LU) coarse solver on a large grid does not fit into GPU memory: use `-bp_mg_coarse_pc_type gamg` |
 | many more KSP iterations than on a CPU | see the workarounds above; `-bp_ksp_view` shows the block size (`bs=2`) of coarse-level matrices. The `iterations.*` tests check this. |
 

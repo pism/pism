@@ -860,7 +860,8 @@ Chebyshev/Jacobi (4 iterations), `-fixed_matrix -keep_solver`; peak of `nvidia-s
   avoid both.
 - A process that hangs keeps its GPU memory: after interrupting a run check
   `nvidia-smi --query-compute-apps=pid,used_memory --format=csv`. (A run with `-info :mat`
-  hung in the GAMG setup once; not reproduced.)
+  hung in the GAMG setup once; not reproduced. Probably uninitialized memory in PETSc's
+  `MatPtAP()`: section 7.8.)
 - Creating the matrix (`MatSetPreallocationCOO()`) takes 12 s at 300 x 300, on the host:
   a one-time cost with `-fixed_matrix`.
 
@@ -1312,8 +1313,33 @@ existed then, with PETSc's `pbjacobi` as the default smoother): **75 of 86 pass*
   (161 KSP iterations), with `-molho_mg_coarse_pc_gamg_agg_nsmooths 0` (71), and GAMG
   built once on a 20 x 20 grid with 4 x 4 blocks runs (72);
   `-molho_mg_coarse_pc_gamg_coarse_eq_limit 200` does not help; two ranks are not
-  affected. Why cuSPARSE hangs is not known. (The Blatter solver once hung in a GAMG
-  setup on a GPU, too, and that could not be reproduced: section 6.8.)
+  affected. (The Blatter solver once hung in a GAMG setup on a GPU, too, and that could
+  not be reproduced: section 6.8.)
+- The cause is memory that is used without being set, on the host: with glibc's
+  `MALLOC_PERTURB_` set (255: new memory is zero; 85: new memory is 0xAA bytes) the same
+  binary and options converge (8 SNES, 71 KSP iterations; twice), without it they hang
+  after `0 SNES Function norm` (twice, 240 s limit; all on one L40S, in one loop). This
+  is the mechanism of PETSc issue #2018 ("CUDA: deadlock in `cusparseSpGEMM_compute`
+  from `MatProductSymbolic_ABC_Basic`", opened 2026-12-01, open on 2026-12-14; comments
+  not read), which has our stack: in the symbolic phase of `MatPtAP()` the host values
+  of the intermediate product `A P` are allocated, never set, and copied to the GPU for
+  the second product, and cuSPARSE never returns if they contain a NaN with all bits
+  set (for example two adjacent `PetscInt` -1 in a freed index array: a guess). It also explains why only a GAMG built a second
+  time hangs: glibc gets large blocks from the kernel (zeros) the first time and
+  re-uses freed ones, with their contents, later. That the place is the one named in
+  the issue was not checked (it needs a PETSc built with the fix proposed there).
+  Consequences:
+  - Any GAMG setup with SEQAIJCUSPARSE matrices can hang, in principle, depending on
+    what the memory it gets held before: the Blatter solver (which still rebuilds GAMG,
+    `fix_level_block_sizes()`), `molho`, and each Newton step, because GAMG's Galerkin
+    products are computed anew then. Seen twice in this work: the case above
+    (always) and the Blatter run of section 6.8 (once).
+  - `export MALLOC_PERTURB_=255` avoids it (with Open MPI: `mpiexec -x MALLOC_PERTURB_`).
+    Its cost (every block is filled when allocated and when freed) was not measured:
+    these runs took 115 s because the node was slow to start programs that day.
+  - `upstream/petsc-gamg-rebuild.c`, a PETSc-only program doing the same steps with its
+    own matrix, does not hang, also with heap memory filled with 0xFF bytes beforehand
+    (`-poison_heap`): there is no small reproducer.
 - `molho` therefore sets the block size where it is lost: it replaces
   `DMCreateInterpolation()` of its grids (`molho_create_interpolation()` in
   `src/molho/grid.cc`) and sets the block size of the interpolation `P`.

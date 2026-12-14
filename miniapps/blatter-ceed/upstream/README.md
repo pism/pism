@@ -103,18 +103,22 @@ cuSPARSE in the MOLHO mini-app (`PORTING_NOTES.md`, section 7.8). On the GPU (L4
 (`molho ... -molho_snes_max_it 1 -molho_ksp_view_pmat binary:<file>`). Not run on a GPU
 yet.
 
-The hang itself is probably PETSc issue #2018 ("CUDA: deadlock in
+The hang itself is, very likely, PETSc issue #2018 ("CUDA: deadlock in
 `cusparseSpGEMM_compute` from `MatProductSymbolic_ABC_Basic`", opened 2026-12-01, open
 when read on 2026-12-14; its comments were not read): the same stack, and according to
 its description the second symbolic product of a `MatPtAP()` copies the host values of
 the intermediate product `A P` to the GPU, which were allocated and never set, and
-cuSPARSE spins if they contain a NaN with all bits set. That would explain why only a
-GAMG that is built a second time hangs: large blocks of memory come from the kernel as
-zeros the first time and are re-used with old contents later. `-poison_heap 30` is a
-test of this: it fills heap memory with 0xFF bytes and frees it before anything else.
-**Not run on a GPU yet.** If it makes the first `MatPtAP()` hang, the program is a
-reproducer for #2018 (which has none), and the environment variable
-`MALLOC_PERTURB_=255` (glibc: new memory is set to zero) should prevent the hang.
+cuSPARSE spins if they contain a NaN with all bits set. Confirmed for the mini-app
+(L40S, 2026-12-14): the `molho` of commit `490749bc6` hangs in the ISMIP-HOM A test on
+80 x 80 nodes (twice) and converges with `MALLOC_PERTURB_=255` and with
+`MALLOC_PERTURB_=85` (glibc: new and freed memory are filled), see `PORTING_NOTES.md`,
+section 7.8. `petsc-gamg-rebuild.c -poison_heap 30` (fill heap memory with 0xFF bytes
+and free it before anything else) does **not** hang, so this program is not a
+reproducer for #2018.
+
+A comment on #2018 could say: seen with PETSc 3.26.2 from conda-forge in
+`PCGAMGCreateLevel_GAMG()` -> `MatPtAP()` when GAMG is set up a second time after
+`PCReset()`; `MALLOC_PERTURB_=255` avoids it. Not drafted.
 
 ```bash
 mpicc -o petsc-gamg-rebuild petsc-gamg-rebuild.c $(pkg-config --cflags --libs PETSc) -lm
