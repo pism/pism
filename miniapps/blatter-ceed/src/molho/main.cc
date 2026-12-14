@@ -326,6 +326,8 @@ PetscErrorCode run(PetscBool *success) {
             verify_only = PETSC_FALSE, save = PETSC_FALSE;
   PetscReal verify_tolerance = 1e-10, max_error = 0.0;
 
+  PetscCall(register_pbjacobi_spmv());
+
   PetscCall(config_from_options(app.config));
   PetscCall(PetscOptionsGetString(NULL, NULL, "-problem", problem_name, sizeof(problem_name), NULL));
   PetscCall(PetscOptionsGetString(NULL, NULL, "-assembly", assembly, sizeof(assembly), NULL));
@@ -401,6 +403,9 @@ PetscErrorCode run(PetscBool *success) {
     // couples the two velocities at a node through beta * (U - U_d), and with a strong bed
     // this coupling dominates the matrix. (ISMIP-HOM A: 72 instead of 5732 KSP iterations.)
     //
+    // This is "pbjacobi_spmv" (pbjacobi.cc) and not PETSc's "pbjacobi": the latter fails
+    // with GPU matrices on more than one rank (PETSc 3.26.2).
+    //
     // Geometric multigrid (-molho_pc_type mg) uses Galerkin coarse operators: residuals
     // and Jacobians are implemented for the finest grid only.
     {
@@ -419,7 +424,7 @@ PetscErrorCode run(PetscBool *success) {
       }
       PetscCall(PetscOptionsHasName(NULL, prefix, "-mg_levels_pc_type", &set));
       if (not set) {
-        PetscCall(PetscOptionsSetValue(NULL, "-molho_mg_levels_pc_type", "pbjacobi"));
+        PetscCall(PetscOptionsSetValue(NULL, "-molho_mg_levels_pc_type", "pbjacobi_spmv"));
       }
     }
     PetscCall(SNESSetFromOptions(snes));

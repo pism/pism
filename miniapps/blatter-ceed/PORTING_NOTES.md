@@ -21,7 +21,7 @@ Done and tested on CPUs (macOS/arm64, PETSc 3.26.2, MPICH, libCEED 1.1.2; backen
 | libCEED versus native: solutions, same solver options | 1e-9 or better; the same number of SNES iterations |
 | libCEED solutions versus PISM | same as the native path |
 
-All of this is in `ctest`: 443 tests of the Blatter solver (and 102 of the MOLHO solver,
+All of this is in `ctest`: 443 tests of the Blatter solver (and 106 of the MOLHO solver,
 section 7), all passing. (On a heavily loaded machine a few
 parallel tests timed out or ended with an MPICH error in `MPI_Finalize` after printing
 correct results; they pass when rerun.)
@@ -851,7 +851,8 @@ Chebyshev/Jacobi (4 iterations), `-fixed_matrix -keep_solver`; peak of `nvidia-s
   `MatProductSymbolic_MPIAIJBACKEND()` (`mpiaij.c:7419`, the product
   `P_loc^T (A_off P_oth)`; the second `cusparseSpGEMM_compute()`, `aijcusparse.cu:2217`),
   on both ranks, with 11 GB or less of 46 GB in use on each card. Not understood.
-  `-matptap_backend_pothbind` is accepted and does not help.
+  `-matptap_backend_pothbind` is accepted and does not help. A draft of a report is in
+  `upstream/` (`petsc-5`), with a reproducer that has not been run on GPUs.
 - So Galerkin coarse operators computed by PETSc on GPUs limit this solver twice: memory
   on one card, a failure on several. Coarse operators assembled from the coarse grids
   avoid both.
@@ -1058,7 +1059,8 @@ and Blatter code; `D(U)` is the SSA membrane operator, `eta` is one viscosity pe
 
 ### 7.3 Verification
 
-All of this is in `ctest` (`ctest -R molho`: 102 tests, 15 seconds), on CPUs only.
+All of this is in `ctest` (`ctest -R molho`: 106 tests, 15 seconds). These are results
+on CPUs; see section 7.8 for GPUs.
 
 | Check | Result |
 |---|---|
@@ -1167,9 +1169,11 @@ are published in its repository.
 2. **Smoothers have to treat the unknowns at a node together.** `beta (U - U_d)` couples
    the two fields at each node, and with a strong bed this coupling dominates the matrix.
    GAMG with its default Chebyshev/Jacobi smoother needs 5732 KSP iterations (8 Newton
-   steps, `ksp_rtol = 1e-10`) for ISMIP-HOM A at 80 km; with point-block Jacobi
-   (`-molho_mg_levels_pc_type pbjacobi`, now the default) it needs 72. SOR works, too
-   (71), but does not run on GPUs.
+   steps, `ksp_rtol = 1e-10`) for ISMIP-HOM A at 80 km; with point-block Jacobi it
+   needs 72. SOR works, too (71), but does not run on GPUs. The default is
+   `-molho_mg_levels_pc_type pbjacobi_spmv`: point-block Jacobi implemented in
+   `src/pbjacobi.cc`, because PETSc's (`pbjacobi`) fails with GPU matrices on several
+   ranks (section 7.8).
 3. **The scale of equations at prescribed degrees of freedom.** With `-ssa` half of the
    unknowns are pinned. Writing those equations as `x - b = 0` puts ones on the diagonal
    of a matrix whose other diagonal entries are about `1e16` (at zero velocity, with the
@@ -1205,13 +1209,48 @@ libCEED's CPU assembly is slower than hand-written loops.
 
 ### 7.7 Not done
 
-- A run on a GPU. Nothing in the libCEED path is specific to CPUs (it follows the Blatter
-  port, including the two workarounds in the Jacobian assembly), but it has not been run.
-  GAMG with point-block Jacobi smoothing would also have to be checked there.
+- A run of the new smoother (`pbjacobi_spmv`) on a GPU, and timings on GPUs (section
+  7.8).
 - Ice margins, Dirichlet boundaries, real geometries.
 - A comparison of `-ssa` to PISM's SSAFEM on the same problem. (The SSA mode is checked by
   the slab and by the manufactured solution.)
 - Coarse-grid operators assembled on coarse grids.
+
+### 7.8 On GPUs
+
+Two NVIDIA L40S, PETSc 3.26.2 with CUDA, libCEED `/gpu/cuda/gen` and `/gpu/cuda/ref`,
+`-molho_dm_vec_type cuda -molho_dm_mat_type aijcusparse` (2026-12-14; the 86 tests that
+existed then, with PETSc's `pbjacobi` as the default smoother): **75 of 86 pass**.
+
+- All operator checks pass (1, 2 and 4 ranks, both backends), i.e. libCEED's assembly
+  with interpolated values and gradients of the same field in one operator works on
+  GPUs. All solves on 1 rank pass: LU, GAMG, geometric multigrid, matrix-free, Picard,
+  the three sliding laws, convergence rates.
+- 11 tests fail, all of them solves on 2 ranks with multigrid and point-block Jacobi
+  smoothing: segmentation faults (5), linear solves that do not converge or need more
+  iterations (72 with native assembly, 111 with libCEED's, for the same matrix), wrong
+  solutions.
+- With plain Jacobi smoothing the 2-rank solve is right (5158 KSP iterations for
+  ISMIP-HOM A at 80 km, as on CPUs), and so is the default solver with CPU matrices on
+  the same machine (72). `-molho_pc_type pbjacobi` alone crashes in
+  `PCSetUp_PBJacobi_CUDA()` (`cudaMemcpy()`).
+- Cause (PETSc): the sequential diagonal block of an MPIAIJCUSPARSE matrix has block
+  size 1 (`-ksp_view` with `-molho_pc_type bjacobi -molho_sub_pc_type pbjacobi` prints
+  "point-block size 1" and a `seqaijcusparse` matrix without `bs=4`). The setup of
+  PCPBJACOBI takes the inverse blocks from that matrix (reciprocals of diagonal entries,
+  one per row) and the block size from the parallel matrix (4), and copies four times
+  more values to the GPU than there are. A draft of a report and a reproducer are in
+  `upstream/` (`petsc-4`).
+- Remedy: `pbjacobi_spmv` (`src/pbjacobi.cc`), a PC that takes the block size from the
+  parallel matrix, inverts the diagonal blocks on the host (once per Jacobian) and
+  stores the result as a block-diagonal matrix of the type of the Jacobian. Applying it
+  is a matrix-vector product, so it runs wherever the matrix type does. On CPUs it
+  reproduces PETSc's `pbjacobi`: the same iteration counts as the only preconditioner
+  (227 on 1, 2 and 4 ranks for ISMIP-HOM A at 80 km) and as the smoother of GAMG (72),
+  solutions equal to round-off (4 `molho.smoothers.*` tests, 1 rank).
+  **Not run on a GPU yet.** GAMG's coarse levels are covered, too: the smoother is used
+  on all levels, and PETSc's would meet the same block size problem there.
+- No timings yet.
 
 ## 8. Open questions
 

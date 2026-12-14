@@ -261,6 +261,11 @@ private:
   PetscScalar ***m_array;
 };
 
+/* pbjacobi.cc */
+//! Register the PC type "pbjacobi_spmv": point-block Jacobi applied as a matrix-vector
+//! product (PCPBJACOBI of PETSc 3.26.2 fails with MATMPIAIJCUSPARSE on several ranks).
+PetscErrorCode register_pbjacobi_spmv();
+
 /* compare.cc */
 //! Relative difference of two matrices (Frobenius norm) using rows selected by `rows`.
 PetscErrorCode matrix_difference(Mat A, Mat B, Vec rows, PetscReal *result);

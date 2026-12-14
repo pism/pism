@@ -36,6 +36,7 @@ add_library(blatter_core STATIC
   src/problems.cc
   src/manufactured_solutions.cc
   src/compare.cc
+  src/pbjacobi.cc
   src/native/element.cc
   src/native/residual.cc
   src/native/jacobian.cc

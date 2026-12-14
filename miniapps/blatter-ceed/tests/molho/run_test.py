@@ -3,12 +3,18 @@
 
   run_test.py [common options] pair OPTIONS_FILE [-- solver options]
   run_test.py [common options] rate OPTIONS_FILE [-- solver options]
+  run_test.py [common options] smoothers OPTIONS_FILE [-- solver options]
 
 pair:  run a case with "-assembly native" and "-assembly ceed" using the same solver
        options. Solutions have to agree and iteration counts have to be the same.
 
 rate:  solve a problem with a known solution on the grid described by the options file
        and on the grid with half the grid spacing, then check the convergence rate.
+
+smoothers: run a case using PETSc's point-block Jacobi ("pbjacobi") and the one implemented
+       here ("pbjacobi_spmv", the default) as multigrid smoothers. These are two
+       implementations of the same preconditioner, so solutions have to agree and iteration
+       counts have to be the same.
 
 Needs NumPy only.
 """
@@ -101,6 +107,26 @@ def pair(args, options):
     return ok
 
 
+def smoothers(args, options):
+    petsc = run(args, options + ["-molho_mg_levels_pc_type", "pbjacobi"])
+    spmv = run(args, options + ["-molho_mg_levels_pc_type", "pbjacobi_spmv"])
+
+    ok = check(petsc.reason.startswith("CONVERGED"), "pbjacobi: {}".format(petsc.reason))
+    ok &= check(spmv.reason.startswith("CONVERGED"), "pbjacobi_spmv: {}".format(spmv.reason))
+
+    ok &= check(petsc.snes == spmv.snes,
+                "SNES iterations: pbjacobi {}, pbjacobi_spmv {}".format(petsc.snes, spmv.snes))
+    ok &= check(abs(petsc.ksp - spmv.ksp) <= args.ksp_slack,
+                "KSP iterations: pbjacobi {}, pbjacobi_spmv {} (allowed difference: {})".format(
+                    petsc.ksp, spmv.ksp, args.ksp_slack))
+
+    d = np.abs(spmv.solution - petsc.solution).max() / np.abs(petsc.solution).max()
+    ok &= check(d <= args.tolerance,
+                "max |pbjacobi_spmv - pbjacobi| / max |pbjacobi| = {:.3e} (tolerance {:.1e})".format(
+                    d, args.tolerance))
+    return ok
+
+
 def rate(args, options):
     grid = read_options(args.options_file)
     Mx, My, dx, dy = int(grid["-Mx"]), int(grid["-My"]), float(grid["-dx"]), float(grid["-dy"])
@@ -144,11 +170,11 @@ if __name__ == "__main__":
     parser.add_argument("--np-flag", default="-n")
     parser.add_argument("--np", type=int, default=1, help="number of MPI processes")
     parser.add_argument("--tolerance", type=float, default=1e-9, help="tolerance for solutions (pair)")
-    parser.add_argument("--ksp-slack", type=int, default=0, help="allowed difference of KSP iteration counts (pair)")
+    parser.add_argument("--ksp-slack", type=int, default=0, help="allowed difference of KSP iteration counts (pair, smoothers)")
     parser.add_argument("--min-rate", type=float, default=1.9, help="required convergence rate (rate)")
-    parser.add_argument("command", choices=["pair", "rate"])
+    parser.add_argument("command", choices=["pair", "rate", "smoothers"])
     parser.add_argument("options_file")
     args = parser.parse_args(argv)
 
-    success = {"pair": pair, "rate": rate}[args.command](args, options)
+    success = {"pair": pair, "rate": rate, "smoothers": smoothers}[args.command](args, options)
     sys.exit(0 if success else 1)

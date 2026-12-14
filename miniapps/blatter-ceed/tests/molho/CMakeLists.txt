@@ -8,6 +8,7 @@
 #   molho.slab.*    an inclined slab: the solution is the SIA (the SSA with -ssa) to round-off
 #   molho.rate.*    convergence rate, manufactured solution (of the SSA with -ssa)
 #   molho.pair.*    libCEED versus native: solutions and iteration counts, same solver options
+#   molho.smoothers.* the point-block Jacobi smoother implemented here versus PETSc's
 #
 # Uses BLATTER_CEED_BACKENDS and BLATTER_TEST_OPTIONS (see ../CMakeLists.txt). On a GPU add
 # "-molho_dm_vec_type;cuda;-molho_dm_mat_type;aijcusparse" to BLATTER_TEST_OPTIONS.
@@ -110,6 +111,17 @@ endforeach()
 
 foreach(backend ${other_backends})
   molho_run(pair ismip-hom-c-010:lu:${backend} 1 ismip-hom-c-010 -- -ceed ${backend} ${molho_lu})
+endforeach()
+
+# The default multigrid smoother ("pbjacobi_spmv", ../../src/pbjacobi.cc) versus PETSc's
+# point-block Jacobi. One rank only: with GPU matrices PETSc's fails on several ranks
+# (PETSc 3.26.2; this is why the other one exists). The frozen bed of the experiment A
+# is where this smoother matters.
+foreach(assembly native ceed)
+  foreach(case ismip-hom-a-080 ismip-hom-c-010)
+    molho_run(smoothers ${case}:${assembly} 1 ${case} --ksp-slack 2 --
+      -assembly ${assembly} -ceed ${default_backend} ${molho_gamg})
+  endforeach()
 endforeach()
 
 # the SSA

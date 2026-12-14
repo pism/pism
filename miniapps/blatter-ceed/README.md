@@ -30,9 +30,9 @@ See [PORTING_NOTES.md](PORTING_NOTES.md) for what was learned and what a port of
 ```bash
 cmake -S . -B build
 cmake --build build -j
-ctest --test-dir build -j 6            # all 545 tests: about 2 minutes on a 12-core laptop
+ctest --test-dir build -j 6            # all 549 tests: about 2 minutes on a 12-core laptop
 ctest --test-dir build -j 6 -LE long   # skip solves of 3D problems
-ctest --test-dir build -j 6 -R molho   # the MOLHO solver only (102 tests, 15 seconds)
+ctest --test-dir build -j 6 -R molho   # the MOLHO solver only (106 tests, 15 seconds)
 ```
 
 PETSc (3.21 or newer, real double precision scalars) and libCEED are found using
@@ -302,7 +302,7 @@ python scripts/molho-vs-blatter.py build --np 4
 | `-beta_max` | ISMIP-HOM: upper limit of basal resistance, Pa a/m (default: `1e8`; see below) |
 | `-max_error` | fail if the error relative to the exact solution (maximum norm) exceeds this |
 | `-o file` | save the solution (PETSc binary, natural ordering, shape `(My, Mx, 4)`: `u`, `v`, `u_d`, `v_d`) |
-| `-molho_...` | solver options. Default preconditioner: algebraic multigrid (GAMG) with point-block Jacobi smoothing |
+| `-molho_...` | solver options. Default preconditioner: algebraic multigrid (GAMG) with point-block Jacobi smoothing (`-molho_mg_levels_pc_type pbjacobi_spmv`, implemented in `src/pbjacobi.cc`) |
 | `-slab_slope`, `-slab_thickness`, `-slab_beta` | the slab: surface slope (degrees), thickness (m), basal resistance (Pa a/m) |
 
 Limits:
@@ -315,7 +315,9 @@ Limits:
   default allows about `1e-3` m/year of sliding in A and B.
 - Geometric multigrid (`-molho_pc_type mg`) needs Galerkin coarse operators (set
   automatically): residuals and Jacobians are implemented on the finest grid only.
-- Not run on a GPU yet.
+- GPUs (section 7.8 of the notes): operator checks and all solves on 1 rank pass. Solves
+  on 2 ranks failed because of a problem in PETSc's point-block Jacobi with GPU matrices;
+  its replacement (`pbjacobi_spmv`, the default smoother) has not been run on a GPU yet.
 
 See section 7 of [PORTING_NOTES.md](PORTING_NOTES.md) for verification results and for the
 comparison to Blatter.
@@ -326,6 +328,7 @@ comparison to Blatter.
 src/
   main.cc                   options, SNES solve, -verify, error norms, output
   compare.cc                differences of vectors and matrices (used by -verify)
+  pbjacobi.cc               the PC "pbjacobi_spmv": point-block Jacobi that works with GPU matrices on several ranks
   blatter.hh                Config, Problem, declarations of everything below
   grid.cc                   DMDA setup, node types, vertical multigrid hierarchy
   problems.cc               ISMIP-HOM and the five verification tests
