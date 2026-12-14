@@ -21,7 +21,7 @@ Done and tested on CPUs (macOS/arm64, PETSc 3.26.2, MPICH, libCEED 1.1.2; backen
 | libCEED versus native: solutions, same solver options | 1e-9 or better; the same number of SNES iterations |
 | libCEED solutions versus PISM | same as the native path |
 
-All of this is in `ctest`: 443 tests of the Blatter solver (and 106 of the MOLHO solver,
+All of this is in `ctest`: 443 tests of the Blatter solver (and 108 of the MOLHO solver,
 section 7), all passing. (On a heavily loaded machine a few
 parallel tests timed out or ended with an MPICH error in `MPI_Finalize` after printing
 correct results; they pass when rerun.)
@@ -1061,7 +1061,7 @@ and Blatter code; `D(U)` is the SSA membrane operator, `eta` is one viscosity pe
 
 ### 7.3 Verification
 
-All of this is in `ctest` (`ctest -R molho`: 106 tests, 15 seconds). These are results
+All of this is in `ctest` (`ctest -R molho`: 108 tests, 15 seconds). These are results
 on CPUs; see section 7.8 for GPUs.
 
 | Check | Result |
@@ -1282,6 +1282,24 @@ existed then, with PETSc's `pbjacobi` as the default smoother): **75 of 86 pass*
   element, i.e. about 16 KB per unknown (section 6.8; 800,000 unknowns in 360,000
   elements), so this is 1.7 times more per unknown. Not broken down; GAMG's Galerkin
   products on all levels are the first suspect.
+- Where the memory goes (`-info :mat`): the work buffers of the 15 matrix products of
+  GAMG's setup add up to 26.9 GiB, i.e. all of it; 21.6 GiB belong to the three products
+  that create the first coarse level from the fine matrix (prolongator smoothing `A P`:
+  4.7 GiB; `A P`: 11.2 GiB; `P^T (A P)`: 5.6 GiB). The matrices of the hierarchy are
+  small (operator complexity 1.14).
+- Geometric multigrid on the two finest levels and GAMG below
+  (`-molho_pc_type mg -molho_pc_mg_levels 3 -molho_mg_coarse_pc_type gamg`; Galerkin
+  products with bilinear interpolation, GAMG sees a 125 x 125 grid) needs 10.8 GB
+  instead of 27.0 and the same time (3.42 s), but 189 KSP iterations where the same
+  solver needs 72 on CPUs. Presumably this is the block size that Galerkin products
+  lose on one GPU rank (section 4.1): GAMG then treats the four unknowns of a node as
+  unrelated, and point-block Jacobi on coarse levels is Jacobi. `molho` uses the
+  Blatter solver's work-around now (`fix_level_block_sizes()`, moved to
+  `src/block_sizes.cc`), which in addition rebuilds smoothers of the levels it
+  corrects. Checked on CPUs by discarding block sizes on purpose
+  (`-discard_level_block_sizes`; ISMIP-HOM A: 69 KSP iterations, 70 with block sizes
+  discarded and restored, 160 without the work-around; 2 `molho.block_sizes.*` tests).
+  **Not run on a GPU yet**, so the 189 iterations are not explained for certain.
 - 1000 x 1000 nodes (4 million unknowns) do not fit on one card (46 GB): out of memory
   in the first Galerkin product of GAMG (`MatPtAP()` in `PCGAMGCreateLevel_GAMG()`),
   i.e. the work buffers of section 6.8 again. Scaling the 500 x 500 peak gives about

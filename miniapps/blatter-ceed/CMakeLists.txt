@@ -37,6 +37,7 @@ add_library(blatter_core STATIC
   src/manufactured_solutions.cc
   src/compare.cc
   src/pbjacobi.cc
+  src/block_sizes.cc
   src/native/element.cc
   src/native/residual.cc
   src/native/jacobian.cc

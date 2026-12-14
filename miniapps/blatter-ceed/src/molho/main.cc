@@ -33,6 +33,8 @@ static const char help[] =
     "  -beta_max <value>   (ISMIP-HOM) upper limit of the basal resistance, Pa a/m (default: 1e8)\n"
     "  -verify             compare native and libCEED residuals and Jacobians at a random state\n"
     "  -verify_only        stop after -verify (no solve)\n"
+    "  -fix_level_block_sizes <b>  set block sizes of coarse-level operators of PCMG (default:\n"
+    "                      true; works around a PETSc issue with GPU matrices)\n"
     "  -max_error <value>  fail if the error relative to the exact solution exceeds this\n"
     "  -o <file>           save the solution (PETSc binary Vec, natural ordering: My x Mx x 4)\n"
     "  -molho_...          solver options\n"
@@ -407,11 +409,16 @@ PetscErrorCode run(PetscBool *success) {
     // with GPU matrices on more than one rank (PETSc 3.26.2).
     //
     // Geometric multigrid (-molho_pc_type mg) uses Galerkin coarse operators: residuals
-    // and Jacobians are implemented for the finest grid only.
+    // and Jacobians are implemented for the finest grid only. These operators lose their
+    // block size with GPU matrices on one rank (PETSc 3.26.2), which would turn
+    // point-block Jacobi into Jacobi on coarse levels: fix_level_block_sizes() restores
+    // it and rebuilds the smoothers.
     {
-      KSP ksp;
-      PC  pc;
+      KSP         ksp;
+      PC          pc;
+      static bool rebuild_smoothers = true;
       PetscCall(SNESGetKSP(snes, &ksp));
+      PetscCall(KSPSetPreSolve(ksp, fix_level_block_sizes, &rebuild_smoothers));
       PetscCall(KSPGetPC(ksp, &pc));
       PetscCall(PCSetType(pc, PCGAMG));
 

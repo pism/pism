@@ -266,6 +266,12 @@ private:
 //! product (PCPBJACOBI of PETSc 3.26.2 fails with MATMPIAIJCUSPARSE on several ranks).
 PetscErrorCode register_pbjacobi_spmv();
 
+/* block_sizes.cc */
+//! KSP "pre-solve" callback: give coarse-level operators of PCMG the block size of the
+//! fine-level one (PETSc 3.26.2 loses it with GPU matrices on one rank). Smoothers on
+//! corrected levels are rebuilt if `ctx` is not NULL.
+PetscErrorCode fix_level_block_sizes(KSP ksp, Vec b, Vec x, void *ctx);
+
 /* compare.cc */
 //! Relative difference of two matrices (Frobenius norm) using rows selected by `rows`.
 PetscErrorCode matrix_difference(Mat A, Mat B, Vec rows, PetscReal *result);

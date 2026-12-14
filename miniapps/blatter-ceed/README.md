@@ -30,9 +30,9 @@ See [PORTING_NOTES.md](PORTING_NOTES.md) for what was learned and what a port of
 ```bash
 cmake -S . -B build
 cmake --build build -j
-ctest --test-dir build -j 6            # all 549 tests: about 2 minutes on a 12-core laptop
+ctest --test-dir build -j 6            # all 551 tests: about 2 minutes on a 12-core laptop
 ctest --test-dir build -j 6 -LE long   # skip solves of 3D problems
-ctest --test-dir build -j 6 -R molho   # the MOLHO solver only (106 tests, 15 seconds)
+ctest --test-dir build -j 6 -R molho   # the MOLHO solver only (108 tests, 15 seconds)
 ```
 
 PETSc (3.21 or newer, real double precision scalars) and libCEED are found using
@@ -330,6 +330,7 @@ src/
   main.cc                   options, SNES solve, -verify, error norms, output
   compare.cc                differences of vectors and matrices (used by -verify)
   pbjacobi.cc               the PC "pbjacobi_spmv": point-block Jacobi that works with GPU matrices on several ranks
+  block_sizes.cc            restores block sizes of coarse multigrid operators (-fix_level_block_sizes)
   blatter.hh                Config, Problem, declarations of everything below
   grid.cc                   DMDA setup, node types, vertical multigrid hierarchy
   problems.cc               ISMIP-HOM and the five verification tests

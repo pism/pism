@@ -9,6 +9,7 @@
 #   molho.rate.*    convergence rate, manufactured solution (of the SSA with -ssa)
 #   molho.pair.*    libCEED versus native: solutions and iteration counts, same solver options
 #   molho.smoothers.* the point-block Jacobi smoother implemented here versus PETSc's
+#   molho.block_sizes.* geometric multigrid: coarse operators that lost their block size
 #
 # Uses BLATTER_CEED_BACKENDS and BLATTER_TEST_OPTIONS (see ../CMakeLists.txt). On a GPU add
 # "-molho_dm_vec_type;cuda;-molho_dm_mat_type;aijcusparse" to BLATTER_TEST_OPTIONS.
@@ -122,6 +123,14 @@ foreach(assembly native ceed)
     molho_run(smoothers ${case}:${assembly} 1 ${case} --ksp-slack 2 --
       -assembly ${assembly} -ceed ${default_backend} ${molho_gamg})
   endforeach()
+endforeach()
+
+# Geometric multigrid with coarse operators that lost their block size (PETSc 3.26.2 with
+# GPU matrices on one rank; forced here) and the work-around, fix_level_block_sizes().
+# The frozen bed of the experiment A is where block sizes matter for the smoother.
+foreach(np 1 2)
+  molho_run(block_sizes ismip-hom-a-080:np${np} ${np} ismip-hom-a-080 --ksp-slack 2 --
+    -assembly native -Mx 80 -My 80 -dx 1000 -dy 1000 ${molho_mg} -molho_mg_coarse_pc_type gamg)
 endforeach()
 
 # the SSA

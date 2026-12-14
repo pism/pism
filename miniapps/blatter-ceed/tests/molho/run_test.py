@@ -4,6 +4,7 @@
   run_test.py [common options] pair OPTIONS_FILE [-- solver options]
   run_test.py [common options] rate OPTIONS_FILE [-- solver options]
   run_test.py [common options] smoothers OPTIONS_FILE [-- solver options]
+  run_test.py [common options] block_sizes OPTIONS_FILE [-- solver options]
 
 pair:  run a case with "-assembly native" and "-assembly ceed" using the same solver
        options. Solutions have to agree and iteration counts have to be the same.
@@ -15,6 +16,12 @@ smoothers: run a case using PETSc's point-block Jacobi ("pbjacobi") and the one 
        here ("pbjacobi_spmv", the default) as multigrid smoothers. These are two
        implementations of the same preconditioner, so solutions have to agree and iteration
        counts have to be the same.
+
+block_sizes: geometric multigrid with coarse operators that lost their block size (as
+       they do with GPU matrices on one rank; forced using -discard_level_block_sizes).
+       With the work-around (-fix_level_block_sizes, on by default) the solver has to
+       behave as if nothing happened; without it, it has to need more iterations (or
+       this test cannot see the problem).
 
 Needs NumPy only.
 """
@@ -127,6 +134,30 @@ def smoothers(args, options):
     return ok
 
 
+def block_sizes(args, options):
+    plain = run(args, options)
+    fixed = run(args, options + ["-discard_level_block_sizes"])
+    broken = run(args, options + ["-discard_level_block_sizes", "-fix_level_block_sizes", "0"])
+
+    ok = check(plain.reason.startswith("CONVERGED"), "plain: {}".format(plain.reason))
+    ok &= check(fixed.reason.startswith("CONVERGED"), "block sizes discarded and restored: {}".format(fixed.reason))
+
+    ok &= check(plain.snes == fixed.snes,
+                "SNES iterations: plain {}, restored {}".format(plain.snes, fixed.snes))
+    ok &= check(abs(plain.ksp - fixed.ksp) <= args.ksp_slack,
+                "KSP iterations: plain {}, restored {} (allowed difference: {})".format(
+                    plain.ksp, fixed.ksp, args.ksp_slack))
+
+    d = np.abs(fixed.solution - plain.solution).max() / np.abs(plain.solution).max()
+    ok &= check(d <= args.tolerance,
+                "max |restored - plain| / max |plain| = {:.3e} (tolerance {:.1e})".format(d, args.tolerance))
+
+    ok &= check(broken.ksp > plain.ksp + args.ksp_slack,
+                "KSP iterations without the work-around: {} (has to exceed {})".format(
+                    broken.ksp, plain.ksp + args.ksp_slack))
+    return ok
+
+
 def rate(args, options):
     grid = read_options(args.options_file)
     Mx, My, dx, dy = int(grid["-Mx"]), int(grid["-My"]), float(grid["-dx"]), float(grid["-dy"])
@@ -170,11 +201,11 @@ if __name__ == "__main__":
     parser.add_argument("--np-flag", default="-n")
     parser.add_argument("--np", type=int, default=1, help="number of MPI processes")
     parser.add_argument("--tolerance", type=float, default=1e-9, help="tolerance for solutions (pair)")
-    parser.add_argument("--ksp-slack", type=int, default=0, help="allowed difference of KSP iteration counts (pair, smoothers)")
+    parser.add_argument("--ksp-slack", type=int, default=0, help="allowed difference of KSP iteration counts (pair, smoothers, block_sizes)")
     parser.add_argument("--min-rate", type=float, default=1.9, help="required convergence rate (rate)")
-    parser.add_argument("command", choices=["pair", "rate", "smoothers"])
+    parser.add_argument("command", choices=["pair", "rate", "smoothers", "block_sizes"])
     parser.add_argument("options_file")
     args = parser.parse_args(argv)
 
-    success = {"pair": pair, "rate": rate, "smoothers": smoothers}[args.command](args, options)
+    success = {"pair": pair, "rate": rate, "smoothers": smoothers, "block_sizes": block_sizes}[args.command](args, options)
     sys.exit(0 if success else 1)
