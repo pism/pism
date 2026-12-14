@@ -409,16 +409,14 @@ PetscErrorCode run(PetscBool *success) {
     // with GPU matrices on more than one rank (PETSc 3.26.2).
     //
     // Geometric multigrid (-molho_pc_type mg) uses Galerkin coarse operators: residuals
-    // and Jacobians are implemented for the finest grid only. These operators lose their
-    // block size with GPU matrices on one rank (PETSc 3.26.2), which would turn
-    // point-block Jacobi into Jacobi on coarse levels: fix_level_block_sizes() restores
-    // it and rebuilds the smoothers.
+    // and Jacobians are implemented for the finest grid only. These operators would lose
+    // their block size with GPU matrices on one rank (PETSc 3.26.2), which would turn
+    // point-block Jacobi into Jacobi on coarse levels: see molho_create_interpolation()
+    // in grid.cc.
     {
-      KSP         ksp;
-      PC          pc;
-      static bool rebuild_smoothers = true;
+      KSP ksp;
+      PC  pc;
       PetscCall(SNESGetKSP(snes, &ksp));
-      PetscCall(KSPSetPreSolve(ksp, fix_level_block_sizes, &rebuild_smoothers));
       PetscCall(KSPGetPC(ksp, &pc));
       PetscCall(PCSetType(pc, PCGAMG));
 

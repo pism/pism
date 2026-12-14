@@ -1289,17 +1289,41 @@ existed then, with PETSc's `pbjacobi` as the default smoother): **75 of 86 pass*
   small (operator complexity 1.14).
 - Geometric multigrid on the two finest levels and GAMG below
   (`-molho_pc_type mg -molho_pc_mg_levels 3 -molho_mg_coarse_pc_type gamg`; Galerkin
-  products with bilinear interpolation, GAMG sees a 125 x 125 grid) needs 10.8 GB
-  instead of 27.0 and the same time (3.42 s), but 189 KSP iterations where the same
-  solver needs 72 on CPUs. Presumably this is the block size that Galerkin products
-  lose on one GPU rank (section 4.1): GAMG then treats the four unknowns of a node as
-  unrelated, and point-block Jacobi on coarse levels is Jacobi. `molho` uses the
-  Blatter solver's work-around now (`fix_level_block_sizes()`, moved to
-  `src/block_sizes.cc`), which in addition rebuilds smoothers of the levels it
-  corrects. Checked on CPUs by discarding block sizes on purpose
-  (`-discard_level_block_sizes`; ISMIP-HOM A: 69 KSP iterations, 70 with block sizes
-  discarded and restored, 160 without the work-around; 2 `molho.block_sizes.*` tests).
-  **Not run on a GPU yet**, so the 189 iterations are not explained for certain.
+  products with bilinear interpolation, GAMG sees a 125 x 125 grid) needs less than
+  half the memory and is faster, once coarse operators have the right block size:
+
+  | 500 x 500, one L40S | SNES / KSP | `SNESSolve` | peak GPU memory |
+  |---|---|---|---|
+  | GAMG (the default) | 7 / 91 | 3.67 s | 27.0 GB |
+  | geometric + GAMG, coarse operators with block size 1 | 7 / 189 | 3.42 s | 10.8 GB |
+  | geometric + GAMG, block sizes corrected after the setup | 7 / 71 | 2.80 s | 11.8 GB |
+
+  (CPUs: 72 KSP iterations.) Galerkin products lose their block size on one GPU rank
+  (section 4.1): GAMG then treats the four unknowns of a node as unrelated, and
+  point-block Jacobi on coarse levels is Jacobi.
+- The third row used the Blatter solver's work-around (`fix_level_block_sizes()` in
+  `src/block_sizes.cc`: set block sizes after the preconditioner was set up, then
+  discard and rebuild GAMG on the coarsest level; for MOLHO also the smoothers). **This
+  hangs for small problems on a GPU**: ISMIP-HOM A and C on 80 x 80 nodes (coarsest
+  grid 20 x 20, 1600 unknowns), one rank, never return from `cusparseSpGEMM_compute()`
+  in the `MatPtAP()` of `PCGAMGCreateLevel_GAMG()` that creates the first level of the
+  rebuilt GAMG (stack traces 50 s apart are the same; `-info :mat` shows the two
+  products before it complete). What was checked: it runs without the work-around
+  (161 KSP iterations), with `-molho_mg_coarse_pc_gamg_agg_nsmooths 0` (71), and GAMG
+  built once on a 20 x 20 grid with 4 x 4 blocks runs (72);
+  `-molho_mg_coarse_pc_gamg_coarse_eq_limit 200` does not help; two ranks are not
+  affected. Why cuSPARSE hangs is not known. (The Blatter solver once hung in a GAMG
+  setup on a GPU, too, and that could not be reproduced: section 6.8.)
+- `molho` therefore sets the block size where it is lost: it replaces
+  `DMCreateInterpolation()` of its grids (`molho_create_interpolation()` in
+  `src/molho/grid.cc`) and sets the block size of the interpolation `P`.
+  `MatProductSymbolic()` gives `P^T A P` the block size of `P`, so coarse operators are
+  right from the start and nothing is rebuilt. Checked on CPUs by converting `P` to AIJ
+  with block size 1, which is what PETSc does on a GPU (`-discard_level_block_sizes`;
+  ISMIP-HOM A on 1 and 2 ranks: 69 KSP iterations, 69 with block sizes discarded and
+  restored, 161 without the correction, the same count as on the GPU; 2
+  `molho.block_sizes.*` tests). **Not run on a GPU yet**: whether this avoids the hang
+  is open.
 - 1000 x 1000 nodes (4 million unknowns) do not fit on one card (46 GB): out of memory
   in the first Galerkin product of GAMG (`MatPtAP()` in `PCGAMGCreateLevel_GAMG()`),
   i.e. the work buffers of section 6.8 again. Scaling the 500 x 500 peak gives about

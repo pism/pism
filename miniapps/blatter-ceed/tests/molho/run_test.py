@@ -17,11 +17,11 @@ smoothers: run a case using PETSc's point-block Jacobi ("pbjacobi") and the one 
        implementations of the same preconditioner, so solutions have to agree and iteration
        counts have to be the same.
 
-block_sizes: geometric multigrid with coarse operators that lost their block size (as
-       they do with GPU matrices on one rank; forced using -discard_level_block_sizes).
-       With the work-around (-fix_level_block_sizes, on by default) the solver has to
-       behave as if nothing happened; without it, it has to need more iterations (or
-       this test cannot see the problem).
+block_sizes: geometric multigrid with an interpolation that lost its block size (as it
+       does with GPU matrices on one rank; forced using -discard_level_block_sizes), and
+       coarse operators with it. With the work-around (-fix_level_block_sizes, on by
+       default) the solver has to behave as if nothing happened; without it, it has to
+       need more iterations (or this test cannot see the problem).
 
 Needs NumPy only.
 """

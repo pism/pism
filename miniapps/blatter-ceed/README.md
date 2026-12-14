@@ -330,7 +330,7 @@ src/
   main.cc                   options, SNES solve, -verify, error norms, output
   compare.cc                differences of vectors and matrices (used by -verify)
   pbjacobi.cc               the PC "pbjacobi_spmv": point-block Jacobi that works with GPU matrices on several ranks
-  block_sizes.cc            restores block sizes of coarse multigrid operators (-fix_level_block_sizes)
+  block_sizes.cc            Blatter: restores block sizes of coarse multigrid operators (-fix_level_block_sizes)
   blatter.hh                Config, Problem, declarations of everything below
   grid.cc                   DMDA setup, node types, vertical multigrid hierarchy
   problems.cc               ISMIP-HOM and the five verification tests

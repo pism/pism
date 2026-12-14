@@ -21,6 +21,8 @@
 
 #include <cmath>
 
+#include <petsc/private/dmimpl.h> /* needed to replace DMCreateInterpolation() of a DMDA */
+
 #include "molho/molho.hh"
 
 MolhoContext molho_physics(const Config &config) {
@@ -38,6 +40,91 @@ MolhoContext molho_physics(const Config &config) {
   result.kappa2 = c * S_1 / 4.0;
 
   return result;
+}
+
+/* DMCreateInterpolation() of a DMDA, replaced by molho_create_interpolation() */
+static PetscErrorCode (*da_create_interpolation)(DM, DM, Mat *, Vec *) = NULL;
+
+/*!
+ * Create the interpolation from the `coarse` to the `fine` grid and make sure it has the
+ * block size of the grid (the number of unknowns at a node).
+ *
+ * Geometric multigrid (PCMG) computes Galerkin coarse operators as products P^T A P, and
+ * the product gets its block size from the interpolation P. With GPU matrices PETSc
+ * 3.26.2 converts P from MAIJ to AIJCUSPARSE, and on one rank the result has block size
+ * 1. Coarse operators have block size 1 then, point-block Jacobi smoothers on coarse
+ * levels turn into Jacobi smoothers and algebraic multigrid (GAMG) on the coarsest level
+ * treats the unknowns at a node as unrelated.
+ *
+ * Setting the block size here, before PCMG uses P, corrects all of that at the source.
+ * (The Blatter solver corrects block sizes of coarse operators after the preconditioner
+ * was set up and rebuilds what depends on them, see block_sizes.cc. Rebuilding GAMG that
+ * way made cuSPARSE hang in MatPtAP() for small MOLHO problems on a GPU.)
+ *
+ * Options:
+ *   -fix_level_block_sizes <bool>      default: true
+ *   -discard_level_block_sizes <bool>  for testing on CPUs, where block sizes are right:
+ *                                      convert P to AIJ and set its block size to 1
+ *                                      first, as PETSc does on a GPU (default: false)
+ */
+static PetscErrorCode molho_create_interpolation(DM coarse, DM fine, Mat *P, Vec *scale) {
+  PetscFunctionBeginUser;
+  PetscCall(da_create_interpolation(coarse, fine, P, scale));
+
+  PetscInt dof = 1;
+  PetscCall(DMDAGetInfo(fine, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &dof, NULL, NULL, NULL, NULL,
+                        NULL));
+
+  PetscBool fix = PETSC_TRUE, discard = PETSC_FALSE;
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-fix_level_block_sizes", &fix, NULL));
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-discard_level_block_sizes", &discard, NULL));
+
+  if (discard) {
+    PetscBool   is_maij = PETSC_FALSE;
+    PetscMPIInt size    = 1;
+    PetscCall(PetscObjectTypeCompareAny((PetscObject)*P, &is_maij, MATSEQMAIJ, MATMPIMAIJ, ""));
+    if (is_maij) {
+      PetscCallMPI(MPI_Comm_size(PetscObjectComm((PetscObject)*P), &size));
+      PetscCall(MatConvert(*P, size == 1 ? MATSEQAIJ : MATMPIAIJ, MAT_INPLACE_MATRIX, P));
+    }
+    PetscCall(MatSetBlockSizes(*P, 1, 1));
+  }
+
+  if (fix) {
+    PetscInt row_bs = 1, column_bs = 1;
+    PetscCall(MatGetBlockSizes(*P, &row_bs, &column_bs));
+    if (row_bs != dof or column_bs != dof) {
+      PetscCall(MatSetBlockSizes(*P, dof, dof));
+    }
+  }
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Make DMCreateInterpolation(da, ...) call molho_create_interpolation(). */
+static PetscErrorCode replace_interpolation(DM da) {
+  PetscFunctionBeginUser;
+  if (da->ops->createinterpolation != molho_create_interpolation) {
+    PetscCheck(da->ops->createinterpolation, PetscObjectComm((PetscObject)da), PETSC_ERR_SUP,
+               "this DM cannot create an interpolation");
+    PetscCheck(da_create_interpolation == NULL or
+                   da_create_interpolation == da->ops->createinterpolation,
+               PetscObjectComm((PetscObject)da), PETSC_ERR_PLIB,
+               "unexpected implementation of DMCreateInterpolation()");
+    da_create_interpolation      = da->ops->createinterpolation;
+    da->ops->createinterpolation = molho_create_interpolation;
+  }
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*!
+ * Called by PETSc's multigrid machinery when it creates a `coarse` grid: PCMG asks the
+ * coarse grid for the interpolation, and a new grid does not inherit the replacement.
+ */
+static PetscErrorCode molho_coarsening_hook(DM /*fine*/, DM coarse, void *ctx) {
+  PetscFunctionBeginUser;
+  PetscCall(replace_interpolation(coarse));
+  PetscCall(DMCoarsenHookAdd(coarse, molho_coarsening_hook, NULL, ctx));
+  PetscFunctionReturn(PETSC_SUCCESS);
 }
 
 PetscErrorCode molho_setup_grid(MolhoApp *app, const char *prefix) {
@@ -58,6 +145,10 @@ PetscErrorCode molho_setup_grid(MolhoApp *app, const char *prefix) {
   PetscCall(DMDASetFieldName(app->da, 1, "v"));
   PetscCall(DMDASetFieldName(app->da, 2, "u_d"));
   PetscCall(DMDASetFieldName(app->da, 3, "v_d"));
+
+  // geometric multigrid: interpolation matrices with the right block size
+  PetscCall(replace_interpolation(app->da));
+  PetscCall(DMCoarsenHookAdd(app->da, molho_coarsening_hook, NULL, NULL));
 
   // input fields: the same grid and domain decomposition
   PetscCall(DMDACreateCompatibleDMDA(app->da, sizeof(MolhoParameters) / sizeof(PetscScalar), &app->da_p));

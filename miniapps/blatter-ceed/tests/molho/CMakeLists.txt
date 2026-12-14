@@ -126,7 +126,7 @@ foreach(assembly native ceed)
 endforeach()
 
 # Geometric multigrid with coarse operators that lost their block size (PETSc 3.26.2 with
-# GPU matrices on one rank; forced here) and the work-around, fix_level_block_sizes().
+# GPU matrices on one rank; forced here) and the work-around, molho_create_interpolation().
 # The frozen bed of the experiment A is where block sizes matter for the smoother.
 foreach(np 1 2)
   molho_run(block_sizes ismip-hom-a-080:np${np} ${np} ismip-hom-a-080 --ksp-slack 2 --
