@@ -1322,8 +1322,11 @@ existed then, with PETSc's `pbjacobi` as the default smoother): **75 of 86 pass*
   with block size 1, which is what PETSc does on a GPU (`-discard_level_block_sizes`;
   ISMIP-HOM A on 1 and 2 ranks: 69 KSP iterations, 69 with block sizes discarded and
   restored, 161 without the correction, the same count as on the GPU; 2
-  `molho.block_sizes.*` tests). **Not run on a GPU yet**: whether this avoids the hang
-  is open.
+  `molho.block_sizes.*` tests). On the GPU (L40S, 1 and 2 ranks) these two tests give
+  the same counts, 69 / 69 / 161, in 14 and 18 s, and the 80 x 80 ISMIP-HOM C run that
+  hung completes with the CPU's result (7 SNES, 123 KSP iterations, maximum speeds
+  equal to all 11 digits printed): no hang. The 500 x 500 run of the table was not
+  repeated with this version.
 - 1000 x 1000 nodes (4 million unknowns) do not fit on one card (46 GB): out of memory
   in the first Galerkin product of GAMG (`MatPtAP()` in `PCGAMGCreateLevel_GAMG()`),
   i.e. the work buffers of section 6.8 again. Scaling the 500 x 500 peak gives about
