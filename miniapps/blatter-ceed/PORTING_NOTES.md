@@ -1211,7 +1211,7 @@ libCEED's CPU assembly is slower than hand-written loops.
 
 ### 7.7 Not done
 
-- Timings on GPUs (section 7.8).
+- Grids beyond about a million unknowns on one GPU (section 7.8).
 - Ice margins, Dirichlet boundaries, real geometries.
 - A comparison of `-ssa` to PISM's SSAFEM on the same problem. (The SSA mode is checked by
   the slab and by the manufactured solution.)
@@ -1255,7 +1255,37 @@ existed then, with PETSc's `pbjacobi` as the default smoother): **75 of 86 pass*
 - With this smoother as the default **all 90 tests pass on the GPUs** (same machine and
   build options, 2026-12-14; 357 s), including the 11 that failed and the 4 comparisons
   of the two smoothers on 1 rank.
-- No timings yet.
+- One measurement: ISMIP-HOM C, 500 x 500 nodes at 1 km spacing (1 million unknowns),
+  zero initial guess, `-molho_snes_rtol 1e-6`, default solver. One L40S with libCEED
+  `/gpu/cuda/gen` versus 8 cores of the same node with native assembly; one run each.
+
+  | | 1 GPU | 8 cores |
+  |---|---|---|
+  | Newton steps / KSP iterations | 7 / 91 | 7 / 94 |
+  | nonlinear solve, s | 3.67 | 8.04 |
+  | linear solves (without the setup), s | 0.60 | 5.06 |
+  | preconditioner setup (7 times), s | 1.98 | 1.95 |
+  | 7 Jacobians, s | 0.86 | 0.85 |
+  | 9 residuals, s | 0.21 | 0.12 |
+
+  The linear solves are 8 times faster on the GPU; the preconditioner setup (GAMG, with
+  its Galerkin products re-computed in each Newton step and parts of its setup on the
+  host) is not faster at all and is more than half of the solve now. Creating the
+  matrix (`MatSetPreallocationCOO()`, on the host) takes another 2.3 s, once.
+  Maximum speeds of the two solutions agree to 4e-10 (relative).
+  A caveat about the CPU run: one rank spent 3.4 s waiting for messages
+  (`VecScatterEnd`, 24 times the minimum over ranks), so its linear solve time may
+  overstate what 8 cores need (process binding was not checked).
+- Memory: the peak of `nvidia-smi`'s `memory.used` (sampled once per second during a
+  7 s run, so possibly too low) was 27.0 GB for this run, i.e. 27 KB per unknown or
+  108 KB per element. The Blatter solver with geometric multigrid needed 35 KB per
+  element, i.e. about 16 KB per unknown (section 6.8; 800,000 unknowns in 360,000
+  elements), so this is 1.7 times more per unknown. Not broken down; GAMG's Galerkin
+  products on all levels are the first suspect.
+- 1000 x 1000 nodes (4 million unknowns) do not fit on one card (46 GB): out of memory
+  in the first Galerkin product of GAMG (`MatPtAP()` in `PCGAMGCreateLevel_GAMG()`),
+  i.e. the work buffers of section 6.8 again. Scaling the 500 x 500 peak gives about
+  1.7 million unknowns (650 x 650 nodes) for one card.
 
 ## 8. Open questions
 

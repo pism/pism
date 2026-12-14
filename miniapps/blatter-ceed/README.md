@@ -318,7 +318,7 @@ Limits:
 - GPUs (section 7.8 of the notes): all tests pass (operator checks on 1, 2 and 4 ranks,
   solves on 1 and 2). PETSc's
   point-block Jacobi fails with GPU matrices on several ranks, which is why the default
-  smoother is `pbjacobi_spmv`. No timings yet.
+  smoother is `pbjacobi_spmv`. One card (46 GB) is too small for 4 million unknowns.
 
 See section 7 of [PORTING_NOTES.md](PORTING_NOTES.md) for verification results and for the
 comparison to Blatter.
