@@ -86,3 +86,36 @@ mpicc -o petsc-ptap-two-gpus petsc-ptap-two-gpus.c $(pkg-config --cflags --libs 
 gpu="-dm_mat_type aijcusparse -dm_vec_type cuda -use_gpu_aware_mpi 0"
 for run in "2:-m 200" "2:-m 200 $gpu" "1:-m 300 $gpu" "2:-m 300 $gpu"; do echo "#### ${run%%:*} rank(s), ${run#*:}"; mpiexec -n ${run%%:*} ./petsc-ptap-two-gpus ${run#*:} 2>&1 | grep -E "^[A-Za-z]|PETSC ERROR: [A-Za-z#]"; done 2>&1 | tee petsc-ptap-two-gpus.log
 ```
+
+`petsc-gamg-rebuild.c` is not attached to a draft. It was written to find out why
+rebuilding GAMG after correcting the block size of a Galerkin coarse operator hangs in
+cuSPARSE in the MOLHO mini-app (`PORTING_NOTES.md`, section 7.8). On the GPU (L40S,
+2026-12-14) it does **not** hang, with its own matrix: all combinations of
+`-set_block_size` and `-rebuild` give the CPU's results. What it does show:
+
+- `-use_ptap`: a `MatPtAP()` of a matrix that is a product itself gives a matrix of
+  zeros (added to `petsc-2`);
+- `-set_block_size after -rebuild reset`: after `PCReset()` GAMG cannot have more levels
+  than it had before (2 instead of 3 here; also on CPUs with `-discard_block_size`).
+  Harmless here; not drafted.
+
+`-load <file>` reads the finest grid matrix from a file, to try the mini-app's Jacobian
+(`molho ... -molho_snes_max_it 1 -molho_ksp_view_pmat binary:<file>`). Not run on a GPU
+yet.
+
+The hang itself is probably PETSc issue #2018 ("CUDA: deadlock in
+`cusparseSpGEMM_compute` from `MatProductSymbolic_ABC_Basic`", opened 2026-12-01, open
+when read on 2026-12-14; its comments were not read): the same stack, and according to
+its description the second symbolic product of a `MatPtAP()` copies the host values of
+the intermediate product `A P` to the GPU, which were allocated and never set, and
+cuSPARSE spins if they contain a NaN with all bits set. That would explain why only a
+GAMG that is built a second time hangs: large blocks of memory come from the kernel as
+zeros the first time and are re-used with old contents later. `-poison_heap 30` is a
+test of this: it fills heap memory with 0xFF bytes and frees it before anything else.
+**Not run on a GPU yet.** If it makes the first `MatPtAP()` hang, the program is a
+reproducer for #2018 (which has none), and the environment variable
+`MALLOC_PERTURB_=255` (glibc: new memory is set to zero) should prevent the hang.
+
+```bash
+mpicc -o petsc-gamg-rebuild petsc-gamg-rebuild.c $(pkg-config --cflags --libs PETSc) -lm
+```

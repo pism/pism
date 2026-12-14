@@ -15,6 +15,12 @@ static const char help[] =
   "               80 -> 40 -> 20 nodes)\n"
   "  -periodic <bool>  periodic in both directions (default: true)\n"
   "  -coupling <b>     strength of the coupling of unknowns at a node (default: 100)\n"
+  "  -load <file>      read the finest grid matrix from a PETSc binary file (it has to\n"
+  "               match -m, -dof and -periodic) instead of assembling the one described\n"
+  "               below\n"
+  "  -poison_heap <MB> before anything else, fill this much heap memory with 0xFF bytes\n"
+  "               and free it, so that memory PETSc allocates later and does not\n"
+  "               initialize is not zero (glibc; at most 30; default: 0, i.e. off)\n"
   "  -use_ptap <bool>  compute coarse operators using MatPtAP() instead of MatGalerkin(),\n"
   "               which PCMG uses (default: false)\n"
   "  -discard_block_size <bool>  set the block size of C to 1 first (this is what happens\n"
@@ -48,8 +54,37 @@ static const char help[] =
   Prints a line before each step, so that the output shows where it hangs.
 */
 
+#include <stdlib.h>
+#include <string.h>
+
 #include <petscdmda.h>
 #include <petscksp.h>
+
+/*
+  Make uninitialized memory visible: with glibc, large blocks come straight from the
+  kernel (zeros) the first time, so code that reads memory it never wrote sees zeros in
+  a short run and whatever was freed before in a long one.
+
+  Freeing a large block raises glibc's threshold for such blocks (to at most 32 MB), so
+  the second block comes from the heap and stays there when freed, with its contents.
+  A double made of 0xFF bytes is a NaN with all bits set.
+*/
+static PetscErrorCode PoisonHeap(PetscInt megabytes)
+{
+  size_t n = (size_t)megabytes << 20;
+  void  *p;
+
+  PetscFunctionBeginUser;
+  PetscCheck(megabytes <= 30, PETSC_COMM_WORLD, PETSC_ERR_ARG_OUTOFRANGE, "-poison_heap: at most 30 (MB)");
+  p = malloc((size_t)31 << 20);
+  free(p);
+  p = malloc(n);
+  PetscCheck(p, PETSC_COMM_WORLD, PETSC_ERR_MEM, "malloc() failed");
+  memset(p, 0xFF, n);
+  free(p);
+  PetscCall(PetscPrintf(PETSC_COMM_WORLD, "filled %d MB of heap memory with 0xFF bytes and freed it\n", (int)megabytes));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
 
 static PetscErrorCode Assemble(DM da, PetscReal coupling, Mat A)
 {
@@ -198,9 +233,11 @@ int main(int argc, char **argv)
   Mat                A, C;
   KSP                ksp;
   Vec                x, b;
-  PetscInt           M = 80, dof = 4, levels = 3, its;
+  PetscInt           M = 80, dof = 4, levels = 3, its, poison = 0;
   PetscReal          coupling = 100.0, norm;
   PetscBool          periodic = PETSC_TRUE, discard = PETSC_FALSE, use_ptap = PETSC_FALSE;
+  PetscBool          load = PETSC_FALSE;
+  char               file[PETSC_MAX_PATH_LEN] = "";
   KSPConvergedReason reason;
   MPI_Comm           comm;
 
@@ -214,6 +251,9 @@ int main(int argc, char **argv)
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-periodic", &periodic, NULL));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-discard_block_size", &discard, NULL));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-use_ptap", &use_ptap, NULL));
+  PetscCall(PetscOptionsGetString(NULL, NULL, "-load", file, sizeof(file), &load));
+  PetscCall(PetscOptionsGetInt(NULL, NULL, "-poison_heap", &poison, NULL));
+  if (poison > 0) PetscCall(PoisonHeap(poison));
   PetscCall(PetscOptionsGetEnum(NULL, NULL, "-set_block_size", when_names, (PetscEnum *)&when, NULL));
   PetscCall(PetscOptionsGetEnum(NULL, NULL, "-rebuild", rebuild_names, (PetscEnum *)&rebuild, NULL));
 
@@ -226,7 +266,15 @@ int main(int argc, char **argv)
   }
 
   PetscCall(DMCreateMatrix(da, &A));
-  PetscCall(Assemble(da, coupling, A));
+  if (load) {
+    PetscViewer viewer;
+
+    PetscCall(PetscViewerBinaryOpen(comm, file, FILE_MODE_READ, &viewer));
+    PetscCall(MatLoad(A, viewer));
+    PetscCall(PetscViewerDestroy(&viewer));
+  } else {
+    PetscCall(Assemble(da, coupling, A));
+  }
   PetscCall(Report("A (finest grid)", A));
 
   /* Galerkin coarse operators, as in PCMG */

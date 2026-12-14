@@ -100,6 +100,20 @@ With `-sync_host` and with `-use_setvalues`, assembly 0:
 - MPIAIJCUSPARSE (2 ranks) was not affected in our application (the reproducer was not
   run on 2 ranks on the GPU).
 
+## Also if A is a product itself (2026-12-14)
+
+The same happens without COO assembly if `A` is the result of a `MatPtAP()`, i.e. another
+matrix whose values exist on the GPU only. `petsc-gamg-rebuild.c -use_ptap` (L40S, PETSc
+3.26.2) computes `C1 = P1^T A P1` and `C2 = P2^T C1 P2` with `A` filled using
+`MatSetValuesStencil()`: `C1` is right, `C2` is a matrix of zeros (CG with Jacobi stops
+with `DIVERGED_INDEFINITE_MAT`, GAMG with "Computed maximum singular value as zero" in
+`PCGAMGOptimizeProlongator_AGG()`). With `MatGalerkin()` instead of `MatPtAP()`, which is
+what PCMG calls, `C2` is right and the solve gives the CPU's result. Presumably this is
+because `MatGalerkin()` looks for zero rows of its result, which reads the values on the
+host and so copies them from the GPU (from memory of the source; not checked). So the
+title should probably say "if the values of A are on the GPU only", and PCMG is protected
+from this case by accident.
+
 ## Workaround
 
 `MatSeqAIJGetArrayRead()` / `MatSeqAIJRestoreArrayRead()` after each `MatSetValuesCOO()`.
