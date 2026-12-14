@@ -15,6 +15,8 @@ static const char help[] =
   "               80 -> 40 -> 20 nodes)\n"
   "  -periodic <bool>  periodic in both directions (default: true)\n"
   "  -coupling <b>     strength of the coupling of unknowns at a node (default: 100)\n"
+  "  -use_ptap <bool>  compute coarse operators using MatPtAP() instead of MatGalerkin(),\n"
+  "               which PCMG uses (default: false)\n"
   "  -discard_block_size <bool>  set the block size of C to 1 first (this is what happens\n"
   "               with SEQAIJCUSPARSE matrices; for CPU runs; default: false)\n"
   "  -set_block_size <never,before,after>  set the block size of C to the number of\n"
@@ -36,7 +38,12 @@ static const char help[] =
   velocities per node that are tied to each other by basal friction.)
 
   Coarse operators are Galerkin products with the interpolation from DMCreateInterpolation(),
-  as in PCMG with -pc_mg_galerkin.
+  computed using MatGalerkin() as in PCMG with -pc_mg_galerkin.
+
+  With -use_ptap they are computed using MatPtAP(). With SEQAIJCUSPARSE matrices (PETSc
+  3.26.2) the second product, C2 = P2^T C1 P2, is a matrix of zeros then: the values of
+  C1 are on the GPU only. (MatGalerkin() looks for zero rows of its result, and that
+  copies the values to the host.)
 
   Prints a line before each step, so that the output shows where it hangs.
 */
@@ -193,7 +200,7 @@ int main(int argc, char **argv)
   Vec                x, b;
   PetscInt           M = 80, dof = 4, levels = 3, its;
   PetscReal          coupling = 100.0, norm;
-  PetscBool          periodic = PETSC_TRUE, discard = PETSC_FALSE;
+  PetscBool          periodic = PETSC_TRUE, discard = PETSC_FALSE, use_ptap = PETSC_FALSE;
   KSPConvergedReason reason;
   MPI_Comm           comm;
 
@@ -206,6 +213,7 @@ int main(int argc, char **argv)
   PetscCall(PetscOptionsGetReal(NULL, NULL, "-coupling", &coupling, NULL));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-periodic", &periodic, NULL));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-discard_block_size", &discard, NULL));
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-use_ptap", &use_ptap, NULL));
   PetscCall(PetscOptionsGetEnum(NULL, NULL, "-set_block_size", when_names, (PetscEnum *)&when, NULL));
   PetscCall(PetscOptionsGetEnum(NULL, NULL, "-rebuild", rebuild_names, (PetscEnum *)&rebuild, NULL));
 
@@ -231,7 +239,8 @@ int main(int argc, char **argv)
     PetscCall(DMCoarsen(fine, comm, &coarse));
     PetscCall(DMCreateInterpolation(coarse, fine, &P, NULL));
     PetscCall(Report("P", P));
-    PetscCall(MatPtAP(C, P, MAT_INITIAL_MATRIX, PETSC_DETERMINE, &product));
+    if (use_ptap) PetscCall(MatPtAP(C, P, MAT_INITIAL_MATRIX, 1.0, &product));
+    else PetscCall(MatGalerkin(P, C, P, MAT_INITIAL_MATRIX, 1.0, &product));
     PetscCall(Report("C = P^T A P", product));
     PetscCall(MatDestroy(&P));
     PetscCall(MatDestroy(&C));
