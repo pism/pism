@@ -31,8 +31,20 @@
  * bs, and the setup of PCPBJACOBI copies bs times more data to the GPU than there is: it
  * crashes or uses garbage (see upstream/petsc-4-pbjacobi-mpiaijcusparse.md). The code
  * below takes the block size from the parallel matrix and nothing else from PCPBJACOBI.
+ *
+ * The setup runs on one host core per rank at every Newton step and on every multigrid
+ * level, so it has to be cheap (on a GPU it was half of the time of a MOLHO solve, see
+ * PORTING_NOTES.md, section 7.6):
+ * - the positions of the entries of diagonal blocks in the CSR arrays of the operator are
+ *   found once and kept for as long as the operator keeps its sparsity pattern,
+ * - the inverses are written to the array of values of the block-diagonal matrix (one
+ *   MatSetValues() call per block only when this matrix is created),
+ * - block sizes up to 4 use an inverse with loop bounds known to the compiler.
+ * The event "PBJacobiSpMVSetUp" of -log_view shows its cost.
  */
 
+#include <algorithm>
+#include <cstring>
 #include <vector>
 
 #include <petsc/private/pcimpl.h> /* needed to implement a PC type */
@@ -41,16 +53,38 @@
 
 namespace {
 
+PetscLogEvent setup_event = 0;
+
 struct BlockJacobi {
   //! the inverse of the block diagonal
-  Mat      D;
-  PetscInt bs;
+  Mat      D  = NULL;
+  PetscInt bs = 0;
+
+  //! For each entry of each diagonal block (row-major, block after block): its position in
+  //! the CSR array of values of the local part of the operator, or -1 if it is not stored.
+  std::vector<PetscInt> positions;
+  //! `positions` is valid for this operator...
+  PetscObjectId operator_id = 0;
+  //! ...with this sparsity pattern
+  PetscObjectState nonzero_state = 0;
+  //! the number of rows `positions` was computed for
+  PetscInt n = 0;
+
+  //! diagonal blocks and then their inverses (kept to avoid allocating it in each setup)
+  std::vector<PetscScalar> blocks;
 };
 
+#if defined(__GNUC__)
+#define ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+#define ALWAYS_INLINE inline
+#endif
+
 /*! Replace the n x n matrix `A` (row-major) by its inverse. Gauss-Jordan elimination with
- *  partial pivoting. Returns false if the matrix is singular.
+ *  partial pivoting. `work` has to have room for 2 n^2 numbers. Returns false if the
+ *  matrix is singular.
  */
-bool invert(PetscInt n, PetscScalar *A, PetscScalar *work) {
+ALWAYS_INLINE bool invert(const PetscInt n, PetscScalar *A, PetscScalar *work) {
   // work: the n x 2n augmented matrix [A | I]
   const PetscInt w = 2 * n;
   for (PetscInt i = 0; i < n; ++i) {
@@ -98,12 +132,73 @@ bool invert(PetscInt n, PetscScalar *A, PetscScalar *work) {
   return true;
 }
 
+/*! Invert `n_blocks` matrices of the size N x N stored one after another. The same
+ *  operations as invert(), with loop bounds known at compile time. Returns the index of the
+ *  first singular matrix or -1.
+ */
+template <int N>
+PetscInt invert_all(PetscInt n_blocks, PetscScalar *blocks) {
+  PetscScalar work[2 * N * N];
+  for (PetscInt b = 0; b < n_blocks; ++b) {
+    if (not invert(N, blocks + (size_t)b * N * N, work)) {
+      return b;
+    }
+  }
+  return -1;
+}
+
+/*! Invert `n_blocks` matrices of the size bs x bs stored one after another. Returns the
+ *  index of the first singular matrix or -1.
+ */
+PetscInt invert_all(PetscInt bs, PetscInt n_blocks, PetscScalar *blocks) {
+  switch (bs) {
+  case 1:
+    return invert_all<1>(n_blocks, blocks);
+  case 2:
+    return invert_all<2>(n_blocks, blocks);
+  case 3:
+    return invert_all<3>(n_blocks, blocks);
+  case 4:
+    return invert_all<4>(n_blocks, blocks);
+  default: {
+    std::vector<PetscScalar> work((size_t)2 * bs * bs);
+    for (PetscInt b = 0; b < n_blocks; ++b) {
+      if (not invert(bs, blocks + (size_t)b * bs * bs, work.data())) {
+        return b;
+      }
+    }
+    return -1;
+  }
+  }
+}
+
+/*! Find the entries of the diagonal blocks of the size bs x bs in the CSR structure
+ *  (`ia`, `ja`) of a matrix with `n` rows.
+ */
+void find_diagonal_blocks(PetscInt n, PetscInt bs, const PetscInt *ia, const PetscInt *ja,
+                          std::vector<PetscInt> &positions) {
+  positions.assign((size_t)n * bs, -1);
+  for (PetscInt first = 0; first < n; first += bs) {
+    // rows and columns [first, first + bs) make up a block
+    for (PetscInt r = first; r < first + bs; ++r) {
+      PetscInt *row = &positions[(size_t)r * bs];
+      for (PetscInt k = ia[r]; k < ia[r + 1]; ++k) {
+        const PetscInt c = ja[k] - first;
+        if (c >= 0 and c < bs) {
+          row[c] = k;
+        }
+      }
+    }
+  }
+}
+
 PetscErrorCode setup(PC pc) {
   PetscFunctionBegin;
   BlockJacobi *jac = (BlockJacobi *)pc->data;
   Mat          P   = pc->pmat;
   MPI_Comm     comm;
   PetscCall(PetscObjectGetComm((PetscObject)pc, &comm));
+  PetscCall(PetscLogEventBegin(setup_event, pc, P, 0, 0));
 
   // sizes and the block size of the *parallel* matrix
   PetscInt bs, n, N, row_start;
@@ -115,37 +210,54 @@ PetscErrorCode setup(PC pc) {
              "the local size %d and the first local row %d have to be divisible by the block size %d", (int)n,
              (int)row_start, (int)bs);
 
-  // the part of the matrix that couples unknowns owned by this rank, in the CSR format
-  Mat                local;
-  PetscBool          is_aij = PETSC_FALSE, done = PETSC_FALSE;
-  PetscInt           m      = 0;
-  const PetscInt    *ia = NULL, *ja = NULL;
-  const PetscScalar *a = NULL;
+  // the part of the matrix that couples unknowns owned by this rank
+  Mat       local;
+  PetscBool is_aij = PETSC_FALSE;
   PetscCall(MatGetDiagonalBlock(P, &local));
   PetscCall(PetscObjectBaseTypeCompare((PetscObject)local, MATSEQAIJ, &is_aij));
   PetscCheck(is_aij, comm, PETSC_ERR_SUP, "pbjacobi_spmv needs an AIJ matrix");
-  PetscCall(MatGetRowIJ(local, 0, PETSC_FALSE, PETSC_FALSE, &m, &ia, &ja, &done));
-  PetscCheck(done and m == n, comm, PETSC_ERR_PLIB, "cannot get the CSR structure of the local part of the matrix");
-  // this copies values to the host if they are on a GPU
-  PetscCall(MatSeqAIJGetArrayRead(local, &a));
 
-  const PetscInt           n_blocks = n / bs;
-  std::vector<PetscScalar> blocks((size_t)n_blocks * bs * bs, 0.0), work((size_t)2 * bs * bs);
-  for (PetscInt r = 0; r < n; ++r) {
-    const PetscInt b = r / bs;
-    for (PetscInt k = ia[r]; k < ia[r + 1]; ++k) {
-      const PetscInt c = ja[k];
-      if (c / bs == b) {
-        blocks[(size_t)b * bs * bs + (r % bs) * bs + (c % bs)] = a[k];
-      }
+  // Where are the entries of diagonal blocks? Look again only if this is a different
+  // matrix or if its sparsity pattern changed.
+  {
+    PetscObjectId    id;
+    PetscObjectState state;
+    PetscCall(PetscObjectGetId((PetscObject)P, &id));
+    PetscCall(MatGetNonzeroState(P, &state));
+    if (jac->positions.empty() or jac->operator_id != id or jac->nonzero_state != state or jac->n != n or
+        jac->bs != bs) {
+      PetscBool       done = PETSC_FALSE;
+      PetscInt        m    = 0;
+      const PetscInt *ia = NULL, *ja = NULL;
+      PetscCall(MatGetRowIJ(local, 0, PETSC_FALSE, PETSC_FALSE, &m, &ia, &ja, &done));
+      PetscCheck(done and m == n, comm, PETSC_ERR_PLIB,
+                 "cannot get the CSR structure of the local part of the matrix");
+      find_diagonal_blocks(n, bs, ia, ja, jac->positions);
+      PetscCall(MatRestoreRowIJ(local, 0, PETSC_FALSE, PETSC_FALSE, &m, &ia, &ja, &done));
+      jac->operator_id   = id;
+      jac->nonzero_state = state;
+      jac->n             = n;
     }
   }
-  PetscCall(MatSeqAIJRestoreArrayRead(local, &a));
-  PetscCall(MatRestoreRowIJ(local, 0, PETSC_FALSE, PETSC_FALSE, &m, &ia, &ja, &done));
 
-  for (PetscInt b = 0; b < n_blocks; ++b) {
-    PetscCheck(invert(bs, &blocks[(size_t)b * bs * bs], work.data()), PETSC_COMM_SELF, PETSC_ERR_MAT_LU_ZRPVT,
-               "singular diagonal block %d (block size %d)", (int)b, (int)bs);
+  // copy the diagonal blocks and invert them
+  const PetscInt n_blocks = n / bs;
+  const size_t   size     = (size_t)n * bs;
+  jac->blocks.resize(size);
+  {
+    PetscScalar       *blocks    = jac->blocks.data();
+    const PetscInt    *positions = jac->positions.data();
+    const PetscScalar *a         = NULL;
+    // this copies values to the host if they are on a GPU
+    PetscCall(MatSeqAIJGetArrayRead(local, &a));
+    for (size_t k = 0; k < size; ++k) {
+      blocks[k] = positions[k] >= 0 ? a[positions[k]] : 0.0;
+    }
+    PetscCall(MatSeqAIJRestoreArrayRead(local, &a));
+
+    const PetscInt singular = invert_all(bs, n_blocks, blocks);
+    PetscCheck(singular < 0, PETSC_COMM_SELF, PETSC_ERR_MAT_LU_ZRPVT, "singular diagonal block %d (block size %d)",
+               (int)singular, (int)bs);
   }
 
   // a new matrix is needed if this is the first setup or if the size changed
@@ -165,18 +277,40 @@ PetscErrorCode setup(PC pc) {
     PetscCall(MatSeqAIJSetPreallocation(jac->D, bs, NULL));
     PetscCall(MatMPIAIJSetPreallocation(jac->D, bs, NULL, 0, NULL));
     jac->bs = bs;
-  }
 
-  std::vector<PetscInt> indices(bs);
-  for (PetscInt b = 0; b < n_blocks; ++b) {
-    for (PetscInt i = 0; i < bs; ++i) {
-      indices[i] = row_start + b * bs + i;
+    // All bs x bs entries of each block are stored, zeros included (MatSetValues() of AIJ
+    // matrices keeps zeros unless MAT_IGNORE_ZERO_ENTRIES is set): the code below relies on
+    // this.
+    std::vector<PetscInt> indices(bs);
+    for (PetscInt b = 0; b < n_blocks; ++b) {
+      for (PetscInt i = 0; i < bs; ++i) {
+        indices[i] = row_start + b * bs + i;
+      }
+      PetscCall(MatSetValues(jac->D, bs, indices.data(), bs, indices.data(), &jac->blocks[(size_t)b * bs * bs],
+                             INSERT_VALUES));
     }
-    PetscCall(MatSetValues(jac->D, bs, indices.data(), bs, indices.data(), &blocks[(size_t)b * bs * bs],
-                           INSERT_VALUES));
+    PetscCall(MatAssemblyBegin(jac->D, MAT_FINAL_ASSEMBLY));
+    PetscCall(MatAssemblyEnd(jac->D, MAT_FINAL_ASSEMBLY));
+  } else {
+    // The matrix exists: row r of its local part stores the bs entries of row r of a
+    // block with increasing column indices, so its array of values is `blocks`.
+    Mat             D_local;
+    PetscBool       done = PETSC_FALSE;
+    PetscInt        m    = 0;
+    const PetscInt *ia = NULL, *ja = NULL;
+    PetscScalar    *d = NULL;
+    PetscCall(MatGetDiagonalBlock(jac->D, &D_local));
+    PetscCall(MatGetRowIJ(D_local, 0, PETSC_FALSE, PETSC_FALSE, &m, &ia, &ja, &done));
+    PetscCheck(done and m == n and (size_t)ia[n] == size, comm, PETSC_ERR_PLIB,
+               "the block-diagonal matrix does not have %d entries in each row", (int)bs);
+    PetscCall(MatRestoreRowIJ(D_local, 0, PETSC_FALSE, PETSC_FALSE, &m, &ia, &ja, &done));
+    // for a GPU matrix this marks values on the host as the current ones
+    PetscCall(MatSeqAIJGetArrayWrite(D_local, &d));
+    std::memcpy(d, jac->blocks.data(), size * sizeof(PetscScalar));
+    PetscCall(MatSeqAIJRestoreArrayWrite(D_local, &d));
+    PetscCall(PetscObjectStateIncrease((PetscObject)jac->D));
   }
-  PetscCall(MatAssemblyBegin(jac->D, MAT_FINAL_ASSEMBLY));
-  PetscCall(MatAssemblyEnd(jac->D, MAT_FINAL_ASSEMBLY));
+  PetscCall(PetscLogEventEnd(setup_event, pc, P, 0, 0));
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -194,14 +328,22 @@ PetscErrorCode apply_transpose(PC pc, Vec x, Vec y) {
 
 PetscErrorCode reset(PC pc) {
   PetscFunctionBegin;
-  PetscCall(MatDestroy(&((BlockJacobi *)pc->data)->D));
+  BlockJacobi *jac = (BlockJacobi *)pc->data;
+  PetscCall(MatDestroy(&jac->D));
+  // release the memory, too
+  std::vector<PetscInt>().swap(jac->positions);
+  std::vector<PetscScalar>().swap(jac->blocks);
+  jac->operator_id   = 0;
+  jac->nonzero_state = 0;
+  jac->n             = 0;
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
 PetscErrorCode destroy(PC pc) {
   PetscFunctionBegin;
   PetscCall(reset(pc));
-  PetscCall(PetscFree(pc->data));
+  delete (BlockJacobi *)pc->data;
+  pc->data = NULL;
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -223,11 +365,7 @@ PetscErrorCode view(PC pc, PetscViewer viewer) {
 
 PetscErrorCode create(PC pc) {
   PetscFunctionBegin;
-  BlockJacobi *jac;
-  PetscCall(PetscNew(&jac));
-  jac->D   = NULL;
-  jac->bs  = 0;
-  pc->data = jac;
+  pc->data = new BlockJacobi;
 
   pc->ops->setup          = setup;
   pc->ops->apply          = apply;
@@ -243,5 +381,6 @@ PetscErrorCode create(PC pc) {
 PetscErrorCode register_pbjacobi_spmv() {
   PetscFunctionBeginUser;
   PetscCall(PCRegister("pbjacobi_spmv", create));
+  PetscCall(PetscLogEventRegister("PBJacobiSpMVSetUp", PC_CLASSID, &setup_event));
   PetscFunctionReturn(PETSC_SUCCESS);
 }

@@ -1227,8 +1227,92 @@ assembly, 6 ranks on the laptop, one run each. Blatter: 10 levels, the productio
 
 MOLHO is 8 to 10 times cheaper (5 times fewer unknowns, fewer Newton steps, a cheaper
 Jacobian). Maximum surface speeds: 483.0 m/year (Blatter) and 484.5 (MOLHO) at 400 x 400.
-On GPUs there is no such pair of runs: the Blatter runs of section 6 use looser
-tolerances and time a later time step.
+
+The same problem at 300 x 300 on one L40S (libCEED `/gpu/cuda/gen`, GPU matrices; Blatter
+with Chebyshev/Jacobi x 4 smoothing, MOLHO with geometric multigrid + GAMG), next to the
+6 laptop ranks. Different machines, one run each, memory not recorded:
+
+| 300 x 300 | SNES / KSP | nonlinear solve | linear solves |
+|---|---|---|---|
+| Blatter, 6 ranks (SOR) | 10 / 39 | 19.4 s | 9.0 s |
+| Blatter, 6 ranks (Chebyshev/Jacobi x 4) | 10 / 39 | 20.1 s | 7.8 s |
+| Blatter, GPU | 10 / 39 | 6.2 s | 1.5 s |
+| MOLHO, 6 ranks | 7 / 67 | 2.0 s | 0.98 s |
+| MOLHO, GPU | 7 / 71 | 1.9 s | 0.18 s |
+
+On the GPU MOLHO is 3.2 times cheaper than Blatter, not 10: its linear solves take a
+tenth of the solve, and what remains (preconditioner setup with parts on the host,
+assembly, transfers) does not shrink with the problem. For the same reason the GPU buys
+a factor of 3 for Blatter and nothing for MOLHO at this size (at 500 x 500: 2.8 s on the
+GPU, 8.0 s on 8 cores of that node, section 7.8). The Blatter GPU run takes 20 s in
+total: the other 14 s are one-time costs (section 6.6).
+
+The same problem at 400 x 400 and 800 x 800 (`-L 800000`) on a chinook GPU node (n152:
+48 cores, 2 L40S), 2026-12-14. Blatter: the solve of the second of two emulated time
+steps (`-keep_solver`; on GPUs `-fixed_matrix` and operators assembled on coarse grids,
+on CPUs Galerkin operators). MOLHO: one cold start, geometric multigrid (3 levels at
+400, 4 at 800) + GAMG. GPU runs: 1 rank per card, `-use_gpu_aware_mpi 0`,
+`-log_view_gpu_time`. One run each. (The run on 4 cards: a later session.)
+
+| | SNES / KSP | nonlinear solve | linear solves | preconditioner setup | GPU memory |
+|---|---|---|---|---|---|
+| 400 x 400: Blatter, 48 ranks (native, SOR) | 10 / 38 | 8.0 s | 3.7 s | 1.0 s | |
+| Blatter, 1 GPU (Chebyshev/Jacobi x 4) | 10 / 52 | 7.6 s | 3.1 s | | 35.9 GB |
+| Blatter, 2 GPUs | 10 / 51 | 6.2 s | 2.2 s | | 19.0 + 18.5 GB |
+| MOLHO, 48 ranks (native) | 7 / 72 | 1.08 s | 0.61 s | 0.23 s | |
+| MOLHO, 1 GPU | 7 / 67 | 2.49 s | 0.36 s | 1.12 s | 7.8 GB |
+| MOLHO, 2 GPUs | 7 / 71 | 2.27 s | 0.36 s | 1.69 s | 4.8 + 4.4 GB |
+| 800 x 800: Blatter, 48 ranks | 10 / 36 | 29.1 s | 16.3 s | 2.9 s | |
+| Blatter, 4 GPUs | 10 / 54 | 9.1 s | 4.1 s | | 37.6 + 36.4 + 36.4 + 36.4 GB |
+| MOLHO, 48 ranks | 7 / 65 | 3.74 s | 2.16 s | 0.79 s | |
+| MOLHO, 1 GPU | 7 / 61 | 6.13 s | 0.97 s | 4.14 s | 27.5 GB |
+| MOLHO, 2 GPUs | fails | | | | |
+| MOLHO, 4 GPUs | 7 / 62 | 3.16 s | 0.47 s | 2.33 s | 9.0 + 7.7 + 7.7 + 7.7 GB |
+| MOLHO, 8 GPUs (no `-log_view`) | 7 / 60 | | | | 7.2 + 7 x 4.2 GB |
+| 1120 x 1120: Blatter, 8 GPUs | 10 / 54 | 9.3 s | 4.1 s | | 38.6 + 7 x 35.6 GB |
+
+(Blatter: linear solves and setup are half of the total of both steps; on GPUs the
+setup includes the coarse Jacobians and is not comparable.)
+
+- Blatter at 400 x 400: one card is as fast as the 48 cores, two cards are 1.3 times
+  faster. At 800 x 800 (12.8 million unknowns) four cards are 3.2 times faster than the
+  48 cores; a card holds a 400 x 400 part of the grid in both cases (36 GB), and the
+  solve takes 9.1 s on four cards against 7.6 s on one for a quarter of the problem.
+  The nodes have 8 cards: 1120 x 1120 x 10 (25 million unknowns, 157 000 columns per
+  card) takes 9.3 s on all of them, so 7.6, 9.1 and 9.3 s on 1, 4 and 8 cards at about
+  the same load per card. No run on CPUs at this size (29.1 s x 1.96 = 57 s if it
+  scales with the grid). The first card needs 3 GB more than the others: 1200 x 1200
+  would need 44 of 46 GB there. The first step takes 47 s on one card (23 s to create
+  the matrix, 20 s for a solve that creates the coarse matrices), 32 s on two
+  (400 x 400), 58 s on four (800 x 800) and 68 s on eight (1120 x 1120).
+- MOLHO: the 48 cores are 2.3 times (400) and 1.6 times (800) faster than one card. The
+  linear solves are faster on the card (0.97 against 2.16 s at 800), the preconditioner
+  setup is 5 times slower (4.1 against 0.8 s) and grows with the grid. 3.0 of the
+  4.1 s are the setup of our smoother `pbjacobi_spmv` (`src/pbjacobi.cc`), measured
+  with `-log_view :file:ascii_flamegraph` (the self time of `PCSetUp;KSPSetUp;PCSetUp`;
+  it has no event of its own). It runs on one host core per rank, 7 times on each of 3
+  levels: it scans all nonzero entries of the matrix for the diagonal blocks, inverts
+  them and inserts them into a matrix block by block with `MatSetValues()`. On CPUs
+  the same work is shared by the ranks and does not show. Plain Jacobi needs no such
+  setup and the same number of iterations here (sliding bed), but 1214 instead of 26
+  with the strong bed of ISMIP-HOM A (160 x 160, 6 ranks), so it is no replacement.
+  Since then the setup looks for the entries of diagonal blocks only when the
+  sparsity pattern changes, writes the inverses to the array of values of its matrix
+  and inverts blocks with loops of fixed length; `PBJacobiSpMVSetUp` in `-log_view`
+  shows its cost. On one laptop core at 800 x 800: 0.74 s instead of 1.8 s (21 calls),
+  the same iterations and speeds; a repeated setup of the finest level takes 16 ms
+  instead of 55 ms at 400 x 400. Not measured on a GPU yet; what is left is bound by
+  memory (reading 16 of 144 entries per block) and would need threads to shrink.
+  The rest of the setup: `MatPtAP` 0.34 s, copies from the GPU 0.10 s, interpolation
+  0.14 s, eigenvalue estimates 0.3 s. `MatSetPreallocationCOO()` takes 5.7 s once,
+  outside the solve. Four cards (3.2 s) are 1.2 times faster than the 48 cores and
+  1.9 times faster than one card; three quarters of the solve are setup.
+- MOLHO is 7 to 8 times cheaper than Blatter on the 48 cores, 3 times on one card.
+- MOLHO on two cards works at 400 x 400 and fails at 800 x 800 in the first `MatPtAP()`
+  of `PCSetUp_MG()` with `CUSPARSE_STATUS_INSUFFICIENT_RESOURCES`
+  (`MatProductSymbolic_MPIAIJBACKEND()`, `mpiaij.c:7419`) with 3.9 and 11.2 of 46 GB in
+  use: the failure of `petsc-5` (section 6), now with 4 unknowns per node. On four
+  cards 800 x 800 works.
 
 ### 7.7 Not done
 
