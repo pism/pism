@@ -859,7 +859,8 @@ Chebyshev/Jacobi (4 iterations), `-fixed_matrix -keep_solver`; peak of `nvidia-s
   on one card, a failure on several. Coarse operators assembled from the coarse grids
   avoid both.
 - A process that hangs keeps its GPU memory: after interrupting a run check
-  `nvidia-smi --query-compute-apps=pid,used_memory --format=csv`. (A run with `-info :mat`
+  `nvidia-smi --query-compute-apps=pid,used_memory --format=csv`, and `ps` for
+  processes that survived (section 7.8). (A run with `-info :mat`
   hung in the GAMG setup once; not reproduced. Probably uninitialized memory in PETSc's
   `MatPtAP()`: section 7.8.)
 - Creating the matrix (`MatSetPreallocationCOO()`) takes 12 s at 300 x 300, on the host:
@@ -1210,6 +1211,25 @@ steps and 147 KSP iterations with either assembly path.
 As for the Blatter solver, the cost is in the linear solver, not in the assembly, and
 libCEED's CPU assembly is slower than hand-written loops.
 
+MOLHO versus Blatter, the same problem on the same machine: ISMIP-HOM C at 1 km spacing
+(`-L 200000` and `-L 400000`), zero initial guess, SNES rtol 1e-6, KSP rtol 1e-5, native
+assembly, 6 ranks on the laptop, one run each. Blatter: 10 levels, the production solver
+(3 levels of multigrid, SOR, Galerkin coarse operators, GAMG on the coarsest level).
+
+| | SNES / KSP | nonlinear solve | Jacobians | preconditioner setup | linear solves |
+|---|---|---|---|---|---|
+| 200 x 200: Blatter (x 10 levels) | 10 / 41 | 9.0 s | 2.7 s | 1.3 s | 4.3 s |
+| MOLHO, GAMG | 7 / 87 | 1.1 s | 0.16 s | 0.37 s | 0.54 s |
+| MOLHO, geometric multigrid + GAMG | 7 / 68 | 0.96 s | 0.16 s | 0.31 s | 0.45 s |
+| 400 x 400: Blatter (x 10 levels) | 10 / 38 | 33.8 s | 10.7 s | 5.1 s | 15.5 s |
+| MOLHO, GAMG | 7 / 91 | 4.0 s | 0.63 s | 1.2 s | 2.1 s |
+| MOLHO, geometric multigrid + GAMG | 7 / 68 | 3.4 s | 0.63 s | 0.98 s | 1.7 s |
+
+MOLHO is 8 to 10 times cheaper (5 times fewer unknowns, fewer Newton steps, a cheaper
+Jacobian). Maximum surface speeds: 483.0 m/year (Blatter) and 484.5 (MOLHO) at 400 x 400.
+On GPUs there is no such pair of runs: the Blatter runs of section 6 use looser
+tolerances and time a later time step.
+
 ### 7.7 Not done
 
 - Grids beyond about a million unknowns on one GPU (section 7.8).
@@ -1336,7 +1356,17 @@ existed then, with PETSc's `pbjacobi` as the default smoother): **75 of 86 pass*
     (always) and the Blatter run of section 6.8 (once).
   - `export MALLOC_PERTURB_=255` avoids it (with Open MPI: `mpiexec -x MALLOC_PERTURB_`).
     Its cost (every block is filled when allocated and when freed) was not measured:
-    these runs took 115 s because the node was slow to start programs that day.
+    these runs took 115 s because they shared a core with left-over processes (below).
+  - **A run that hangs like this survives `timeout`** (and the time limit of `ctest`):
+    `mpiexec` is killed, the process stays, with parent 1, spinning on the core it was
+    bound to. Open MPI binds every one-rank run to the same core, so each left-over
+    process slows down all later runs on the node: after four of them a program that
+    only calls `MPI_Init()` took 90 s instead of 3 (14 ms per `sched_yield()` in
+    `strace -c -w`), and tests took 70 to 100 s instead of 5. This looked like a slow
+    node or file system for hours. Check with
+    `ps -u $USER -o pid,ppid,pcpu,psr,etime,comm --sort=-pcpu | head` and remove them
+    with `pkill -9 -x molho`; to try a run that may hang use
+    `mpiexec -n 1 timeout -s KILL 240 ./molho ...`, which kills the program itself.
   - `upstream/petsc-gamg-rebuild.c`, a PETSc-only program doing the same steps with its
     own matrix, does not hang, also with heap memory filled with 0xFF bytes beforehand
     (`-poison_heap`): there is no small reproducer.
@@ -1351,8 +1381,9 @@ existed then, with PETSc's `pbjacobi` as the default smoother): **75 of 86 pass*
   `molho.block_sizes.*` tests). On the GPU (L40S, 1 and 2 ranks) these two tests give
   the same counts, 69 / 69 / 161, in 14 and 18 s, and the 80 x 80 ISMIP-HOM C run that
   hung completes with the CPU's result (7 SNES, 123 KSP iterations, maximum speeds
-  equal to all 11 digits printed): no hang. The 500 x 500 run of the table was not
-  repeated with this version.
+  equal to all 11 digits printed): no hang. All 92 MOLHO tests of the GPU build pass
+  with this version (2026-12-14). The 500 x 500 run of the table was not repeated
+  with it.
 - 1000 x 1000 nodes (4 million unknowns) do not fit on one card (46 GB): out of memory
   in the first Galerkin product of GAMG (`MatPtAP()` in `PCGAMGCreateLevel_GAMG()`),
   i.e. the work buffers of section 6.8 again. Scaling the 500 x 500 peak gives about
