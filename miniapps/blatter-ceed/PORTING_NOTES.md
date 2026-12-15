@@ -1266,6 +1266,7 @@ on CPUs Galerkin operators). MOLHO: one cold start, geometric multigrid (3 level
 | Blatter, 4 GPUs | 10 / 54 | 9.1 s | 4.1 s | | 37.6 + 36.4 + 36.4 + 36.4 GB |
 | MOLHO, 48 ranks | 7 / 65 | 3.74 s | 2.16 s | 0.79 s | |
 | MOLHO, 1 GPU | 7 / 61 | 6.13 s | 0.97 s | 4.14 s | 27.5 GB |
+| MOLHO, 1 GPU, cheaper smoother setup (below) | 7 / 61 | 4.09 s | 0.97 s | 2.10 s | |
 | MOLHO, 2 GPUs | fails | | | | |
 | MOLHO, 4 GPUs | 7 / 62 | 3.16 s | 0.47 s | 2.33 s | 9.0 + 7.7 + 7.7 + 7.7 GB |
 | MOLHO, 8 GPUs (no `-log_view`) | 7 / 60 | | | | 7.2 + 7 x 4.2 GB |
@@ -1301,8 +1302,12 @@ setup includes the coarse Jacobians and is not comparable.)
   and inverts blocks with loops of fixed length; `PBJacobiSpMVSetUp` in `-log_view`
   shows its cost. On one laptop core at 800 x 800: 0.74 s instead of 1.8 s (21 calls),
   the same iterations and speeds; a repeated setup of the finest level takes 16 ms
-  instead of 55 ms at 400 x 400. Not measured on a GPU yet; what is left is bound by
-  memory (reading 16 of 144 entries per block) and would need threads to shrink.
+  instead of 55 ms at 400 x 400. On one L40S at 800 x 800: 0.96 s instead of 3.0 s,
+  so the solve takes 4.09 s instead of 6.13 s (48 cores: 3.74 s); all 92 MOLHO tests
+  of the GPU build pass. What is left is bound by memory (reading 16 of 144 entries
+  per block) and would need threads to shrink. The solve is now 2.1 s of setup (0.96 s
+  of it this smoother), 0.97 s of linear solves and 0.94 s of Jacobians (0.24 s of
+  that to copy values to the host, the workaround for `petsc-2`).
   The rest of the setup: `MatPtAP` 0.34 s, copies from the GPU 0.10 s, interpolation
   0.14 s, eigenvalue estimates 0.3 s. `MatSetPreallocationCOO()` takes 5.7 s once,
   outside the solve. Four cards (3.2 s) are 1.2 times faster than the 48 cores and
