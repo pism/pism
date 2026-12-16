@@ -300,7 +300,7 @@ python scripts/molho-vs-blatter.py build --np 4
 | `-problem` | `ismip_hom_a` ... `ismip_hom_d`, `slab` (an inclined slab; exact solution), `manufactured` (a manufactured solution; periodic) |
 | `-assembly`, `-ceed`, `-jacobian_mf`, `-picard`, `-verify`, `-verify_only` | as for `blatter` |
 | `-ssa` | set the deformational velocity to zero: the SSA |
-| `-mg_matrix_free` | libCEED, with `-molho_pc_type mg`: no assembled Jacobian except on the coarsest level. Jacobians are applied matrix-free, smoothers get their diagonal blocks from libCEED, operators of coarse levels are computed on coarse grids. Much less memory (a quarter on CPUs; 3.4 times less on a GPU with `-mg_probe_blocks 0`); slower on CPUs (section 7.9 of the notes) |
+| `-mg_matrix_free` | libCEED, with `-molho_pc_type mg`: no assembled Jacobian except on the coarsest level. Jacobians are applied matrix-free, smoothers get their diagonal blocks from libCEED, operators of coarse levels are computed on coarse grids. On a GPU: 7.5 times less memory and 1.25 times faster than Galerkin coarse operators once set up; on CPUs: a quarter of the memory, twice the time (section 7.9 of the notes) |
 | `-mg_probe_blocks` | smoothers of matrix-free levels: get diagonal blocks from 16 applications of the Jacobian to "coloured" vectors and invert and apply them with libCEED, all on the device (default: `true`; `false`: libCEED assembles the block diagonal and the host inverts it, which is faster on CPUs and needs twice the memory) |
 | `-coarse_inputs` | how coarse grids get ice thickness, hardness and yield stress from the next finer grid: `average` (default) or `injection` |
 | `-verify_levels n` | with `-verify`: check Jacobians and diagonal blocks on `n - 1` coarser grids, too |

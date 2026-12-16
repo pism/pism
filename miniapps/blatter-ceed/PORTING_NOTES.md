@@ -994,6 +994,37 @@ default on CPUs and needs nothing new from PETSc:
   ranks or GPUs. Whether Eisenstat-Walker stalls like this from a *warm* start on some
   rank counts is not known (it did not on a glacier with 2 ranks, section 6.7).
 
+### 6.10 Matrix-free products on the finest level (a check before porting section 7.9)
+
+`-jacobian_mf` with geometric multigrid makes every product on the finest level
+matrix-free, not only the ones of the outer Krylov method: PCMG smooths with the operator
+of the SNES (a matrix-free one here) and builds the Jacobi preconditioner of the smoother
+from the assembled matrix. So two runs that differ in this option only show what
+matrix-free products on the finest level cost in a solve. One L40S, 300 x 300 x 10 with
+1 km spacing, `-bp_pc_mg_galerkin none -fixed_matrix -keep_solver`, Chebyshev/Jacobi x 4,
+SNES rtol 1e-6, KSP rtol 1e-5, three time steps (10 / 49 iterations each, 20772 products
+in total with either option):
+
+| sums over 3 steps | assembled | `-jacobian_mf` |
+|---|---|---|
+| `KSPSolve` | 5.49 s | 7.67 s |
+| `MatMult` | 4.69 s | 7.39 s |
+| `PCApply` | 5.22 s | 7.16 s |
+
+- Linear solves are 1.4 times slower: 0.7 s more per time step. If about 1500 of the
+  products are on the finest level (9 per application of the preconditioner), a
+  matrix-free product costs about 1.8 ms more than one by cuSPARSE (1.8 million rows,
+  97 million entries); MOLHO: 1.6 times the time of an assembled product (section 7.9).
+- What matrix-free levels would save per step is of the same size: the assembly of the
+  finest Jacobian (about 0.09 s each, 10 per step, section 6.9) and its insertion. So for
+  Blatter the expected gain is memory (and the creation of the matrix in the first
+  step), with the time per step about unchanged; for MOLHO the setup dominated and the
+  time improved, too.
+- Times of whole steps of these two runs are not usable: `SNESJacobianEval` took 41.8 s
+  in one run and 16.4 s in the other for the same 96 assemblies, and steps of one run
+  took 15.2 and 24.6 s. Something else was using the host (no process of ours: `ps`
+  showed none right after).
+
 ## 7. MOLHO: a depth-integrated model in the same framework
 
 `molho` (sources in `src/molho/`, QFunctions in `src/ceed/qfunctions/molho*.h`) solves the
@@ -1325,7 +1356,6 @@ setup includes the coarse Jacobians and is not comparable.)
 - Ice margins, Dirichlet boundaries, real geometries.
 - A comparison of `-ssa` to PISM's SSAFEM on the same problem. (The SSA mode is checked by
   the slab and by the manufactured solution.)
-- Matrix-free multigrid (section 7.9) on GPUs.
 
 ### 7.8 On GPUs
 
@@ -1618,11 +1648,41 @@ diagonal inverted on the host (the first version):
   (0.13 s for 42 numeric products) compared to assembling and inserting the coarse
   matrices (1.4 s), and the sparsity patterns of the coarse levels cost 3.6 s once
   (inside the setup).
-- The smoother setup without the host (16 products, inversion and application by
-  libCEED; now the default) is not measured on GPUs yet.
-- If products matter: store the linearization at quadrature points once per Newton step
+
+With the smoother that stays on the device (16 products, inversion and application by
+libCEED; the default) and `-solves 3`: the first solve contains one-time costs (sparsity
+patterns, creation of levels, compilation of kernels), the second and third take the
+same time to 0.01 s. The same node, 800 x 800, 4 levels; times of the second solve:
+
+| | SNES / KSP | first solve | solve | linear solves | PC setup | smoother setup | Jacobians | GPU memory |
+|---|---|---|---|---|---|---|---|---|
+| 1 card: Galerkin | 7 / 61 | 4.11 s (+ 5.69 s) | 3.17 s | 0.96 s | 1.40 s | 0.74 s | 0.77 s | 27.5 GB |
+| matrix-free, blocks by libCEED, host | 7 / 60 | 6.79 s | 3.26 s | 1.53 s | 1.69 s | 1.12 s | 0.02 s | 7.7 GB |
+| matrix-free, the default | 7 / 60 | 8.59 s | 2.53 s | 1.51 s | 0.97 s | 0.45 s | 0.02 s | 3.7 GB |
+| 2 cards: matrix-free, the default | 7 / 63 | 3.46 s | 1.68 s | 0.99 s | 0.67 s | 0.24 s | 0.01 s | 2.6 + 2.2 GB |
+
+(5.69 s: `MatSetPreallocationCOO()` of the Jacobian, before the first solve.)
+
+- Matrix-free multigrid with this smoother is 1.25 times faster than Galerkin coarse
+  operators on one card and needs 7.5 times less memory (3.7 instead of 27.5 GB for 2.56
+  million unknowns). One card is now 1.5 times faster than the 48 cores of the node
+  (3.74 s, section 7.6; it was 1.6 times slower), two cards 2.2 times.
+- The linear solves are 1.6 times slower than with assembled matrices (products by
+  libCEED against cuSPARSE); the setup and the Jacobians more than make up for it: no
+  assembly, no Galerkin products, no copy of matrix values to the host.
+- The smoother setup takes 0.45 instead of 1.12 s (21 setups of 16 products each) and
+  the blocks applied by libCEED cost the same as the matrix they replace (`PCApply` 1.31
+  and 1.32 s). libCEED's assembly of the block diagonal held half of the memory.
+- The first solve takes 6.1 s longer than a later one (Galerkin: 0.9 s plus the 5.7 s of
+  the sparsity pattern): creation of the levels 2.2 s, and the first use of each operator
+  (compilation of kernels: each level has its own operators) in the Jacobian (0.9 s) and
+  in the smoother (1.5 s). It varied between runs (level creation: 0.8 to 6.2 s) while a
+  process left over from an earlier session was holding a core and a card; with that
+  process gone it was 1.5 to 2.2 s. Timings of single solves from that session are in
+  the table above this one and are not comparable.
+- Not done: store the linearization at quadrature points once per Newton step
   (viscosity, sliding coefficient and their derivatives) instead of recomputing it in
-  every product.
+  every product, to make products cheaper; share compiled kernels between levels.
 
 ## 8. Open questions
 
