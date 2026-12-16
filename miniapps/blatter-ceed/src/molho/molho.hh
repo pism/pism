@@ -149,6 +149,10 @@ struct MolhoApp {
   bool mg_matrix_free = false;
   //! Restrict inputs to coarse grids by injection instead of averaging (-coarse_inputs)
   bool inject_inputs = false;
+  //! Smoothers of matrix-free levels: get diagonal blocks by applying the Jacobian to
+  //! "coloured" vectors and keep them on the device (-mg_probe_blocks; false: libCEED
+  //! assembles the block diagonal and the host inverts it)
+  bool probe_blocks = true;
   ///@}
 };
 
@@ -191,5 +195,10 @@ PetscErrorCode molho_ceed_create_shell(MolhoApp *app, Mat *A);
 /*! Diagonal blocks (4 x 4, one per node, row-major) of the Jacobian linearized at the
  *  current state, as a global vector with 16 values per node owned by `app`. */
 PetscErrorCode molho_ceed_diagonal_blocks(MolhoApp *app, Vec *result);
+/*! Point-block Jacobi for the Jacobian linearized at the current state, without a matrix:
+ *  setup (`done` is false if this is not available for the grid of `app`) and
+ *  application. */
+PetscErrorCode molho_ceed_smoother_setup(MolhoApp *app, PetscBool *done);
+PetscErrorCode molho_ceed_smoother_apply(MolhoApp *app, Vec x, Vec y);
 
 #endif /* MOLHO_MINIAPP_HH */

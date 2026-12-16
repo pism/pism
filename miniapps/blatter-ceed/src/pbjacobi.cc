@@ -43,7 +43,9 @@
  * The event "PBJacobiSpMVSetUp" of -log_view shows its cost.
  *
  * Matrices that are not assembled (matrix-free operators) can provide their diagonal
- * blocks themselves: see PBJACOBI_SPMV_GET_BLOCKS in blatter.hh.
+ * blocks themselves (PBJACOBI_SPMV_GET_BLOCKS in blatter.hh) or do all the work
+ * (PBJACOBI_SPMV_SETUP, PBJACOBI_SPMV_APPLY); this preconditioner then is the place where
+ * PETSc finds it.
  */
 
 #include <algorithm>
@@ -62,6 +64,10 @@ struct BlockJacobi {
   //! the inverse of the block diagonal
   Mat      D  = NULL;
   PetscInt bs = 0;
+
+  //! set if the operator applies the preconditioner itself (PBJACOBI_SPMV_APPLY); then
+  //! nothing else here is used
+  PBJacobiApply matrix_apply = NULL;
 
   //! For each entry of each diagonal block (row-major, block after block): its position in
   //! the CSR array of values of the local part of the operator, or -1 if it is not stored.
@@ -213,6 +219,26 @@ PetscErrorCode setup(PC pc) {
              "the local size %d and the first local row %d have to be divisible by the block size %d", (int)n,
              (int)row_start, (int)bs);
 
+  // an operator that implements point-block Jacobi itself
+  {
+    PBJacobiSetUp matrix_setup = NULL;
+    PBJacobiApply matrix_apply = NULL;
+    PetscCall(PetscObjectQueryFunction((PetscObject)P, PBJACOBI_SPMV_SETUP, &matrix_setup));
+    PetscCall(PetscObjectQueryFunction((PetscObject)P, PBJACOBI_SPMV_APPLY, &matrix_apply));
+    jac->matrix_apply = NULL;
+    if (matrix_setup != NULL and matrix_apply != NULL) {
+      PetscBool done = PETSC_FALSE;
+      PetscCall(matrix_setup(P, &done));
+      if (done) {
+        PetscCall(MatDestroy(&jac->D));
+        jac->matrix_apply = matrix_apply;
+        jac->bs           = bs;
+        PetscCall(PetscLogEventEnd(setup_event, pc, P, 0, 0));
+        PetscFunctionReturn(PETSC_SUCCESS);
+      }
+    }
+  }
+
   const PetscInt n_blocks = n / bs;
   const size_t   size     = (size_t)n * bs;
   jac->blocks.resize(size);
@@ -340,13 +366,21 @@ PetscErrorCode setup(PC pc) {
 
 PetscErrorCode apply(PC pc, Vec x, Vec y) {
   PetscFunctionBegin;
-  PetscCall(MatMult(((BlockJacobi *)pc->data)->D, x, y));
+  BlockJacobi *jac = (BlockJacobi *)pc->data;
+  if (jac->matrix_apply != NULL) {
+    PetscCall(jac->matrix_apply(pc->pmat, x, y));
+  } else {
+    PetscCall(MatMult(jac->D, x, y));
+  }
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
 PetscErrorCode apply_transpose(PC pc, Vec x, Vec y) {
   PetscFunctionBegin;
-  PetscCall(MatMultTranspose(((BlockJacobi *)pc->data)->D, x, y));
+  BlockJacobi *jac = (BlockJacobi *)pc->data;
+  PetscCheck(jac->matrix_apply == NULL, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP,
+             "the transpose is not available if the operator applies the preconditioner itself");
+  PetscCall(MatMultTranspose(jac->D, x, y));
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -354,6 +388,7 @@ PetscErrorCode reset(PC pc) {
   PetscFunctionBegin;
   BlockJacobi *jac = (BlockJacobi *)pc->data;
   PetscCall(MatDestroy(&jac->D));
+  jac->matrix_apply = NULL;
   // release the memory, too
   std::vector<PetscInt>().swap(jac->positions);
   std::vector<PetscScalar>().swap(jac->blocks);
@@ -377,12 +412,16 @@ PetscErrorCode view(PC pc, PetscViewer viewer) {
   PetscBool    ascii = PETSC_FALSE;
   PetscCall(PetscObjectTypeCompare((PetscObject)viewer, PETSCVIEWERASCII, &ascii));
   if (ascii) {
-    MatType type = "not set up";
-    if (jac->D != NULL) {
-      PetscCall(MatGetType(jac->D, &type));
+    if (jac->matrix_apply != NULL) {
+      PetscCall(PetscViewerASCIIPrintf(viewer, "  point-block size %d, applied by the operator\n", (int)jac->bs));
+    } else {
+      MatType type = "not set up";
+      if (jac->D != NULL) {
+        PetscCall(MatGetType(jac->D, &type));
+      }
+      PetscCall(PetscViewerASCIIPrintf(viewer, "  point-block size %d, applied as a matrix-vector product (%s)\n",
+                                       (int)jac->bs, type));
     }
-    PetscCall(PetscViewerASCIIPrintf(viewer, "  point-block size %d, applied as a matrix-vector product (%s)\n",
-                                     (int)jac->bs, type));
   }
   PetscFunctionReturn(PETSC_SUCCESS);
 }

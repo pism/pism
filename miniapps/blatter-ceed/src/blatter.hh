@@ -272,6 +272,14 @@ PetscErrorCode register_pbjacobi_spmv();
 /*! `blocks`: a vector with bs * bs values per block (row-major), owned by the matrix;
  *  `type`: the type of the matrix used to apply the preconditioner. */
 typedef PetscErrorCode (*PBJacobiGetBlocks)(Mat A, Vec *blocks, MatType *type);
+/*! Names of functions a matrix can provide to implement point-block Jacobi itself (for
+ *  example on a GPU, without a matrix of inverted blocks). The setup is called each time
+ *  the preconditioner is set up; if it sets `done` to false the preconditioner asks for
+ *  blocks instead (PBJACOBI_SPMV_GET_BLOCKS). */
+#define PBJACOBI_SPMV_SETUP "PBJacobiSpMVSetUp_C"
+#define PBJACOBI_SPMV_APPLY "PBJacobiSpMVApply_C"
+typedef PetscErrorCode (*PBJacobiSetUp)(Mat A, PetscBool *done);
+typedef PetscErrorCode (*PBJacobiApply)(Mat A, Vec x, Vec y);
 
 /* block_sizes.cc */
 //! KSP "pre-solve" callback: give coarse-level operators of PCMG the block size of the

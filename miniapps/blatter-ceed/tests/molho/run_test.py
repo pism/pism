@@ -25,10 +25,11 @@ block_sizes: geometric multigrid with an interpolation that lost its block size 
        need more iterations (or this test cannot see the problem).
 
 matrix_free: geometric multigrid with operators of coarse levels computed on coarse grids
-       (-molho_pc_mg_galerkin none), three ways: assembled matrices (native), assembled
+       (-molho_pc_mg_galerkin none), four ways: assembled matrices (native), assembled
        matrices (libCEED), and matrix-free except on the coarsest level (libCEED,
-       -mg_matrix_free). The three are the same preconditioner up to round-off, so
-       solutions have to agree and iteration counts have to be the same.
+       -mg_matrix_free) with either way to get the diagonal blocks of the smoother
+       (-mg_probe_blocks). These are the same preconditioner up to round-off, so solutions
+       have to agree and iteration counts have to be the same.
 
 Needs NumPy only.
 """
@@ -168,7 +169,9 @@ def block_sizes(args, options):
 def matrix_free(args, options):
     runs = [("native, assembled", run(args, ["-assembly", "native", "-molho_pc_mg_galerkin", "none"] + options)),
             ("libCEED, assembled", run(args, ["-assembly", "ceed", "-molho_pc_mg_galerkin", "none"] + options)),
-            ("libCEED, matrix-free", run(args, ["-assembly", "ceed", "-mg_matrix_free"] + options))]
+            ("libCEED, matrix-free", run(args, ["-assembly", "ceed", "-mg_matrix_free"] + options)),
+            ("libCEED, matrix-free, assembled block diagonal",
+             run(args, ["-assembly", "ceed", "-mg_matrix_free", "-mg_probe_blocks", "0"] + options))]
 
     ok = True
     for name, r in runs:

@@ -1494,7 +1494,8 @@ exist; both compute operators of coarse levels on coarse grids
 - **matrix-free** (`-mg_matrix_free`, libCEED): a matrix on the coarsest level only (for
   GAMG). On the other levels the Jacobian is applied by libCEED (the operator of
   `-jacobian_mf`), and the point-block Jacobi smoother gets its 4 x 4 diagonal blocks from
-  `CeedOperatorLinearAssemblePointBlockDiagonal()`.
+  `CeedOperatorLinearAssemblePointBlockDiagonal()` or (the default, see below) from 16
+  applications of the operator.
 
 How it works:
 
@@ -1514,11 +1515,23 @@ How it works:
 - PETSc evaluates the residual on a coarse grid before it asks for the Jacobian and
   ignores the result. Jacobians here do not need that call, so it does nothing on coarse
   grids.
-- A matrix-free operator gives its diagonal blocks to `pbjacobi_spmv` through a function
-  attached to the matrix (`PBJACOBI_SPMV_GET_BLOCKS` in `blatter.hh`). libCEED writes the
-  blocks to a vector with 16 values per node (on the GPU if vectors are there);
-  contributions of elements owned by other ranks are added, prescribed degrees of freedom
-  are handled as in the operator, and the smoother inverts the blocks as before.
+- A matrix-free operator provides the smoother through functions attached to the matrix
+  (`blatter.hh`); `pbjacobi_spmv` is where PETSc finds it. Two ways:
+  - `-mg_probe_blocks 0`, `PBJACOBI_SPMV_GET_BLOCKS`: libCEED assembles the block diagonal
+    into a vector with 16 values per node (on the GPU if vectors are there); contributions
+    of elements owned by other ranks are added, prescribed degrees of freedom are handled
+    as in the operator, and `pbjacobi_spmv` inverts the blocks on the host and applies
+    them as a matrix, as for assembled operators.
+  - the default, `PBJACOBI_SPMV_SETUP` and `PBJACOBI_SPMV_APPLY`: nodes `(i, j)` get the
+    colour `(i mod 2) + 2 (j mod 2)`, so the four nodes of an element have four colours.
+    The Jacobian applied to a vector that is 1 in the component `c` at the nodes of one
+    colour gives the column `c` of the diagonal blocks of these nodes: 16 applications
+    (4 colours, 4 components) give all blocks. Two libCEED operators with one "element"
+    of one node per grid node, acting on the arrays of global vectors, invert the blocks
+    (Gauss-Jordan with partial pivoting in a QFunction) and multiply by them. No matrix,
+    no sparsity pattern, nothing on the host. (A periodic direction needs an even number
+    of nodes, which a grid that has a coarser one always has; otherwise the first way is
+    used.)
 - The sparsity pattern of libCEED (`CeedOperatorLinearAssembleSymbolic()`) is now computed
   only for levels that have a matrix.
 
@@ -1528,7 +1541,9 @@ Checks (laptop):
   equals the native one to `2e-15`, the matrix-free product equals the assembled one to
   `3e-16`, and libCEED's diagonal blocks equal the ones of the assembled matrix to
   `9e-16` (1 and 3 ranks, with `-ssa`, both ways to restrict inputs; tests
-  `molho.levels.*`).
+  `molho.levels.*`). The smoother of the matrix-free operator applied to a vector equals
+  the one built from the assembled matrix to `5e-12` with either way to get the blocks
+  (the frozen bed of experiment A: the blocks are badly conditioned).
 - The three variants of "operators on coarse grids" (native assembled, libCEED assembled,
   matrix-free) are one preconditioner: same iteration counts and solutions (tests
   `molho.matrix_free.*`).
@@ -1571,13 +1586,43 @@ the largest resident sizes of all ranks):
   libCEED (4.6 of 9.7 s; 21 calls), which costs a third of a full assembly; the rest is
   mostly the eigenvalue estimates of the Chebyshev smoothers (matrix-free products
   again).
-- So on CPUs this is a way to save memory, not time. On GPUs the balance may differ
-  (Jacobian assembly, `MatPtAP()`, the copy of matrix values to the host for the
-  smoother and 5.7 s of `MatSetPreallocationCOO()` go away; a product has to compete
-  with cuSPARSE): not measured yet.
-- If products matter on GPUs: store the linearization at quadrature points once per
-  Newton step (viscosity, sliding coefficient and their derivatives) instead of
-  recomputing it in every product.
+- So on CPUs this is a way to save memory, not time.
+- The table uses libCEED's block diagonal (`-mg_probe_blocks 0`). With blocks from 16
+  applications of the operator (the default) the 800 x 800 run on 6 ranks takes 31.2 s
+  (the smoother setup 6.3 instead of 4.6 s: 16 slow products) and 3.9 GB instead of
+  8.4 GB: libCEED's assembly keeps the linearized QFunction, 144 values per quadrature
+  point.
+
+On GPUs (chinook, L40S cards, section 7.6; `/gpu/cuda/gen`, 800 x 800, 4 levels; the
+18 tests `molho.levels.*` and `molho.matrix_free.*` pass there), with libCEED's block
+diagonal inverted on the host (the first version):
+
+| | SNES / KSP | solve | linear solves | PC setup | Jacobians | GPU memory |
+|---|---|---|---|---|---|---|
+| 1 card: Galerkin | 7 / 61 | 4.08 s | 0.98 s | 2.08 s | 0.94 s | 28.0 GB |
+| on coarse grids, assembled | 7 / 60 | 8.56 s | 0.96 s | 6.58 s | 2.35 s | 14.5 GB |
+| matrix-free | 7 / 60 | 5.34 s | 1.54 s | 3.71 s | 0.11 s | 8.1 GB |
+| 2 cards: Galerkin | fails (`petsc-5`) | | | | | |
+| on coarse grids, assembled | 7 / 63 | 5.59 s | 0.69 s | 4.42 s | 0.81 s | 8.2 + 7.4 GB |
+| matrix-free | 7 / 63 | 4.06 s | 1.03 s | 2.97 s | 0.10 s | 5.0 + 4.2 GB |
+
+- Matrix-free on one card: 3.4 times less memory than Galerkin and 1.3 times the time.
+  It also has no `MatSetPreallocationCOO()` of the Jacobian (5.7 s once, outside of the
+  solve). A product by libCEED costs 1.7 times one by cuSPARSE (3151 products: 1.71
+  against 1.00 s, including the ones by the matrix of the smoother). 1.97 s of the setup
+  are the smoother (libCEED's block diagonal 21 times, inverted on the host) and 0.8 s
+  the creation of the levels (once).
+- Both alternatives work on two cards, where Galerkin products fail. Matrix-free is the
+  fastest MOLHO run at this size on up to two cards (4.06 s).
+- Assembling on coarse grids is the slowest: on a GPU a Galerkin product is cheap
+  (0.13 s for 42 numeric products) compared to assembling and inserting the coarse
+  matrices (1.4 s), and the sparsity patterns of the coarse levels cost 3.6 s once
+  (inside the setup).
+- The smoother setup without the host (16 products, inversion and application by
+  libCEED; now the default) is not measured on GPUs yet.
+- If products matter: store the linearization at quadrature points once per Newton step
+  (viscosity, sliding coefficient and their derivatives) instead of recomputing it in
+  every product.
 
 ## 8. Open questions
 

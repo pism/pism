@@ -190,4 +190,90 @@ CEED_QFUNCTION(MolhoSource)(void *ctx, CeedInt Q, const CeedScalar *const *in, C
   return CEED_ERROR_SUCCESS;
 }
 
+/* Invert 4 x 4 blocks, one per node (the block diagonal of the Jacobian). Inputs: "c0",
+ * "c1", "c2", "c3": columns of blocks, i.e. the component r of "c2" is the entry (r, 2).
+ * Output: "inverse", 16 components, row-major.
+ *
+ * Gauss-Jordan elimination with partial pivoting. A singular block gives values that are
+ * not finite: the caller checks.
+ */
+CEED_QFUNCTION(MolhoInvertBlocks)(void *ctx, CeedInt Q, const CeedScalar *const *in, CeedScalar *const *out) {
+  const CeedScalar(*c0)[CEED_Q_VLA] = (const CeedScalar(*)[CEED_Q_VLA])in[0];
+  const CeedScalar(*c1)[CEED_Q_VLA] = (const CeedScalar(*)[CEED_Q_VLA])in[1];
+  const CeedScalar(*c2)[CEED_Q_VLA] = (const CeedScalar(*)[CEED_Q_VLA])in[2];
+  const CeedScalar(*c3)[CEED_Q_VLA] = (const CeedScalar(*)[CEED_Q_VLA])in[3];
+  CeedScalar(*inverse)[CEED_Q_VLA]  = (CeedScalar(*)[CEED_Q_VLA])out[0];
+
+  /* no CeedPragmaSIMD: the pivot search does not vectorize */
+  for (CeedInt i = 0; i < Q; i++) {
+    CeedScalar A[4][8];
+
+    for (CeedInt r = 0; r < 4; r++) {
+      A[r][0] = c0[r][i];
+      A[r][1] = c1[r][i];
+      A[r][2] = c2[r][i];
+      A[r][3] = c3[r][i];
+      for (CeedInt k = 0; k < 4; k++) {
+        A[r][4 + k] = (r == k) ? 1.0 : 0.0;
+      }
+    }
+
+    for (CeedInt p = 0; p < 4; p++) {
+      CeedInt    pivot = p;
+      CeedScalar big   = fabs(A[p][p]);
+      for (CeedInt r = p + 1; r < 4; r++) {
+        if (fabs(A[r][p]) > big) {
+          big   = fabs(A[r][p]);
+          pivot = r;
+        }
+      }
+      if (pivot != p) {
+        for (CeedInt k = 0; k < 8; k++) {
+          const CeedScalar t = A[p][k];
+          A[p][k]            = A[pivot][k];
+          A[pivot][k]        = t;
+        }
+      }
+      {
+        const CeedScalar s = 1.0 / A[p][p];
+        for (CeedInt k = 0; k < 8; k++) {
+          A[p][k] *= s;
+        }
+      }
+      for (CeedInt r = 0; r < 4; r++) {
+        if (r != p) {
+          const CeedScalar f = A[r][p];
+          for (CeedInt k = 0; k < 8; k++) {
+            A[r][k] -= f * A[p][k];
+          }
+        }
+      }
+    }
+
+    for (CeedInt r = 0; r < 4; r++) {
+      for (CeedInt k = 0; k < 4; k++) {
+        inverse[4 * r + k][i] = A[r][4 + k];
+      }
+    }
+  }
+  return CEED_ERROR_SUCCESS;
+}
+
+/* Multiply by 4 x 4 blocks, one per node. Inputs: "x" (4 components), "blocks" (16
+ * components, row-major). Output: "y".
+ */
+CEED_QFUNCTION(MolhoApplyBlocks)(void *ctx, CeedInt Q, const CeedScalar *const *in, CeedScalar *const *out) {
+  const CeedScalar(*x)[CEED_Q_VLA]      = (const CeedScalar(*)[CEED_Q_VLA])in[0];
+  const CeedScalar(*blocks)[CEED_Q_VLA] = (const CeedScalar(*)[CEED_Q_VLA])in[1];
+  CeedScalar(*y)[CEED_Q_VLA]            = (CeedScalar(*)[CEED_Q_VLA])out[0];
+
+  CeedPragmaSIMD for (CeedInt i = 0; i < Q; i++) {
+    for (CeedInt r = 0; r < 4; r++) {
+      y[r][i] = blocks[4 * r][i] * x[0][i] + blocks[4 * r + 1][i] * x[1][i] + blocks[4 * r + 2][i] * x[2][i] +
+                blocks[4 * r + 3][i] * x[3][i];
+    }
+  }
+  return CEED_ERROR_SUCCESS;
+}
+
 #endif /* BLATTER_QFUNCTIONS_MOLHO_H */

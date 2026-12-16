@@ -35,7 +35,7 @@
 
 extern "C" {
 extern const BlatterQFunction molho_qf_setup, molho_qf_coordinates, molho_qf_residual, molho_qf_jacobian,
-    molho_qf_driving_stress, molho_qf_source;
+    molho_qf_driving_stress, molho_qf_source, molho_qf_invert_blocks, molho_qf_apply_blocks;
 }
 
 /*! libCEED objects and the PETSc vectors used to apply them (see CeedData in ceed/internal.hh). */
@@ -93,6 +93,28 @@ struct MolhoCeed {
   Vec B_mask = nullptr, B_ones = nullptr;
   //! wrapper of `B_local`
   CeedVector blocks = nullptr;
+  ///@}
+
+  /*! @name Point-block Jacobi without a matrix and without the host (matrix-free levels,
+   *  see molho_ceed_smoother_setup())
+   *
+   * Diagonal blocks come from 16 applications of the Jacobian to "coloured" vectors;
+   * libCEED operators with one "element" per node invert the blocks and multiply by them.
+   */
+  ///@{
+  //! true if set up; `probing_available` is false if the grid cannot be coloured
+  bool probing_ready = false, probing_available = false;
+  //! local vectors: 1 at nodes of one of 4 colours; 1 in one of 4 components
+  Vec color[4] = {}, component[4] = {};
+  //! local work vector
+  Vec Z_local = nullptr;
+  //! global vectors: columns of diagonal blocks; prescribed degrees of freedom (columns
+  //! are multiplied by `Z_mask`, then `Z_ones` is added)
+  Vec Z[4] = {}, Z_mask[4] = {}, Z_ones[4] = {};
+  //! wrappers of `Z`; inverses of diagonal blocks; wrappers of arguments of the
+  //! preconditioner
+  CeedVector z[4] = {}, inverse = nullptr, gx = nullptr, gy = nullptr;
+  CeedOperator op_invert = nullptr, op_apply_blocks = nullptr;
   ///@}
 };
 

@@ -32,6 +32,10 @@ static const char help[] =
     "                      coarsest level: Jacobians are applied matrix-free, smoothers get\n"
     "                      diagonal blocks from libCEED, operators of coarse levels are\n"
     "                      computed on coarse grids (-molho_pc_mg_galerkin none)\n"
+    "  -mg_probe_blocks <b>  smoothers of matrix-free levels: get diagonal blocks from 16\n"
+    "                      applications of the Jacobian and invert and apply them with libCEED\n"
+    "                      (default: true; false: libCEED assembles the block diagonal, the\n"
+    "                      host inverts it)\n"
     "  -coarse_inputs <t>  how coarse grids get ice thickness, hardness and yield stress from\n"
     "                      the next finer grid: average (default) or injection\n"
     "  -picard             use the Picard linearization instead of Newton's method\n"
@@ -329,6 +333,41 @@ PetscErrorCode verify_level(MolhoApp *level, PetscReal tolerance, PetscBool *suc
     PetscCall(report("diagonal blocks, ceed - assembled", global[1] > 0.0 ? global[0] / global[1] : global[0]));
   }
 
+  // The smoother (point-block Jacobi) of the matrix-free operator, with diagonal blocks
+  // from libCEED's assembly or from applications of the operator, versus the one built
+  // from the assembled matrix.
+  {
+    const bool probe_blocks = level->probe_blocks;
+    PC         assembled;
+    PetscCall(PCCreate(level->comm, &assembled));
+    PetscCall(PCSetType(assembled, "pbjacobi_spmv"));
+    PetscCall(PCSetOperators(assembled, J_ceed, J_ceed));
+    PetscCall(PCSetUp(assembled));
+    PetscCall(PCApply(assembled, dX, Y2));
+    PetscCall(PCDestroy(&assembled));
+
+    for (int probe = 0; probe < 2; ++probe) {
+      PC        pc;
+      PetscReal norm, norm_2;
+      level->probe_blocks = (probe == 1);
+      PetscCall(PCCreate(level->comm, &pc));
+      PetscCall(PCSetType(pc, "pbjacobi_spmv"));
+      PetscCall(PCSetOperators(pc, A_ceed, A_ceed));
+      PetscCall(PCSetUp(pc));
+      PetscCall(PCApply(pc, dX, Y1));
+      PetscCall(PCDestroy(&pc));
+
+      PetscCall(VecAXPY(Y1, -1.0, Y2));
+      PetscCall(VecNorm(Y1, NORM_2, &norm));
+      PetscCall(VecNorm(Y2, NORM_2, &norm_2));
+      // inverses of blocks: errors grow with their condition numbers (a frozen bed)
+      const PetscReal error = norm_2 > 0.0 ? norm / norm_2 : norm;
+      PetscCall(report(probe ? "smoother, probed - assembled" : "smoother, ceed blocks - assembled",
+                       error * tolerance / PetscMax(tolerance, 1e-8)));
+    }
+    level->probe_blocks = probe_blocks;
+  }
+
   PetscCall(MatDestroy(&J_native));
   PetscCall(MatDestroy(&J_ceed));
   PetscCall(MatDestroy(&A_ceed));
@@ -454,7 +493,7 @@ PetscErrorCode run(PetscBool *success) {
   char problem_name[256] = "ismip_hom_a", assembly[64] = "native", resource[PETSC_MAX_PATH_LEN] = "/cpu/self",
        output[PETSC_MAX_PATH_LEN] = "";
   PetscBool matrix_free = PETSC_FALSE, picard = PETSC_FALSE, ssa = PETSC_FALSE, verify = PETSC_FALSE,
-            verify_only = PETSC_FALSE, save = PETSC_FALSE, mg_matrix_free = PETSC_FALSE;
+            verify_only = PETSC_FALSE, save = PETSC_FALSE, mg_matrix_free = PETSC_FALSE, probe_blocks = PETSC_TRUE;
   PetscReal verify_tolerance = 1e-10, max_error = 0.0;
   PetscInt  n_verify_levels = 1;
   char      coarse_inputs[64] = "average";
@@ -468,6 +507,7 @@ PetscErrorCode run(PetscBool *success) {
   PetscCall(PetscOptionsGetString(NULL, NULL, "-o", output, sizeof(output), &save));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-jacobian_mf", &matrix_free, NULL));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-mg_matrix_free", &mg_matrix_free, NULL));
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-mg_probe_blocks", &probe_blocks, NULL));
   PetscCall(PetscOptionsGetString(NULL, NULL, "-coarse_inputs", coarse_inputs, sizeof(coarse_inputs), NULL));
   PetscCall(PetscOptionsGetInt(NULL, NULL, "-verify_levels", &n_verify_levels, NULL));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-picard", &picard, NULL));
@@ -495,6 +535,7 @@ PetscErrorCode run(PetscBool *success) {
   app.ceed_assembly  = use_ceed;
   app.mg_matrix_free = (mg_matrix_free == PETSC_TRUE);
   app.inject_inputs  = (strcmp(coarse_inputs, "injection") == 0);
+  app.probe_blocks   = (probe_blocks == PETSC_TRUE);
   try {
     app.problem = molho_create_problem(problem_name, app.config, app.physics, app.ssa);
   } catch (std::exception &e) {

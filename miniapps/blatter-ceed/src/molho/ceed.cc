@@ -498,6 +498,157 @@ PetscErrorCode get_blocks(Mat A, Vec *blocks, MatType *type) {
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+/*! Point-block Jacobi provided by a matrix-free Jacobian (see PBJACOBI_SPMV_SETUP). */
+PetscErrorCode smoother_setup(Mat A, PetscBool *done) {
+  PetscFunctionBeginUser;
+  MolhoApp *app;
+  PetscCall(MatShellGetContext(A, &app));
+  PetscCall(molho_ceed_smoother_setup(app, done));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode smoother_apply(Mat A, Vec x, Vec y) {
+  PetscFunctionBeginUser;
+  MolhoApp *app;
+  PetscCall(MatShellGetContext(A, &app));
+  PetscCall(molho_ceed_smoother_apply(app, x, y));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*!
+ * Create what molho_ceed_smoother_setup() needs: "colours" of nodes, masks for prescribed
+ * degrees of freedom and operators that invert and apply diagonal blocks.
+ *
+ * Nodes (i, j) get the colour (i mod 2) + 2 (j mod 2), so the four nodes of an element
+ * have four different colours. A periodic direction needs an even number of nodes for
+ * that (always true for a grid that can be coarsened).
+ */
+PetscErrorCode setup_probing(MolhoApp *app) {
+  PetscFunctionBeginUser;
+  MolhoCeed *d    = app->ceed;
+  Ceed       ceed = d->ceed;
+
+  d->probing_ready = true;
+
+  DMDALocalInfo info;
+  PetscCall(DMDAGetLocalInfo(app->da, &info));
+
+  d->probing_available = not((info.bx == DM_BOUNDARY_PERIODIC and info.mx % 2 != 0) or
+                             (info.by == DM_BOUNDARY_PERIODIC and info.my % 2 != 0));
+  if (not d->probing_available) {
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+
+  const PetscInt n_owned = info.xm * info.ym;
+
+  PetscCall(DMCreateLocalVector(app->da, &d->Z_local));
+  for (int k = 0; k < 4; ++k) {
+    PetscCall(VecDuplicate(d->Z_local, &d->color[k]));
+    PetscCall(VecDuplicate(d->Z_local, &d->component[k]));
+    PetscCall(DMCreateGlobalVector(app->da, &d->Z[k]));
+    PetscCall(VecDuplicate(d->Z[k], &d->Z_mask[k]));
+    PetscCall(VecDuplicate(d->Z[k], &d->Z_ones[k]));
+  }
+
+  // colours and components: local vectors, including ghosts
+  for (int k = 0; k < 4; ++k) {
+    PetscScalar ***color, ***component;
+    PetscCall(DMDAVecGetArrayDOFWrite(app->da, d->color[k], &color));
+    PetscCall(DMDAVecGetArrayDOFWrite(app->da, d->component[k], &component));
+    for (PetscInt j = info.gys; j < info.gys + info.gym; ++j) {
+      for (PetscInt i = info.gxs; i < info.gxs + info.gxm; ++i) {
+        // ghosts of periodic grids have indices -1 and M
+        const int c = (int)(((i % 2) + 2) % 2 + 2 * (((j % 2) + 2) % 2));
+        for (int r = 0; r < 4; ++r) {
+          color[j][i][r]     = (c == k) ? 1.0 : 0.0;
+          component[j][i][r] = (r == k) ? 1.0 : 0.0;
+        }
+      }
+    }
+    PetscCall(DMDAVecRestoreArrayDOFWrite(app->da, d->color[k], &color));
+    PetscCall(DMDAVecRestoreArrayDOFWrite(app->da, d->component[k], &component));
+  }
+
+  // prescribed degrees of freedom: the entry (r, c) of a block is multiplied by
+  // mask(r) * mask(c); diagonal entries of prescribed ones are set to the scaling factor
+  {
+    const PetscScalar *mask;
+    PetscCall(VecGetArrayRead(app->mask, &mask));
+    for (int c = 0; c < 4; ++c) {
+      PetscScalar *z_mask, *z_ones;
+      PetscCall(VecGetArrayWrite(d->Z_mask[c], &z_mask));
+      PetscCall(VecGetArrayWrite(d->Z_ones[c], &z_ones));
+      for (PetscInt node = 0; node < n_owned; ++node) {
+        for (int r = 0; r < 4; ++r) {
+          const PetscScalar m_r = mask[node * 4 + r], m_c = mask[node * 4 + c];
+          z_mask[node * 4 + r] = m_r * m_c;
+          z_ones[node * 4 + r] = (r == c) ? app->prescribed_scale * (1.0 - m_r) : 0.0;
+        }
+      }
+      PetscCall(VecRestoreArrayWrite(d->Z_mask[c], &z_mask));
+      PetscCall(VecRestoreArrayWrite(d->Z_ones[c], &z_ones));
+    }
+    PetscCall(VecRestoreArrayRead(app->mask, &mask));
+  }
+
+  if (n_owned == 0) {
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+
+  // Operators acting on arrays of *global* vectors: one "element" with one node and one
+  // "quadrature point" per node owned by this rank.
+  const CeedSize size_4 = (CeedSize)4 * n_owned, size_16 = (CeedSize)16 * n_owned;
+  for (int k = 0; k < 4; ++k) {
+    PetscCallCeed(ceed, CeedVectorCreate(ceed, size_4, &d->z[k]));
+  }
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, size_4, &d->gx));
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, size_4, &d->gy));
+  PetscCallCeed(ceed, CeedVectorCreate(ceed, size_16, &d->inverse));
+  PetscCallCeed(ceed, CeedVectorSetValue(d->inverse, 0.0));
+
+  CeedElemRestriction restr_4, restr_16;
+  {
+    const CeedInt strides_4[3] = { 4, 1, 4 }, strides_16[3] = { 16, 1, 16 };
+    PetscCallCeed(ceed, CeedElemRestrictionCreateStrided(ceed, (CeedInt)n_owned, 1, 4, size_4, strides_4, &restr_4));
+    PetscCallCeed(ceed,
+                  CeedElemRestrictionCreateStrided(ceed, (CeedInt)n_owned, 1, 16, size_16, strides_16, &restr_16));
+  }
+
+  {
+    const char   *names[4] = { "c0", "c1", "c2", "c3" };
+    CeedQFunction qf;
+    PetscCall(create_qfunction(ceed, molho_qf_invert_blocks, nullptr, &qf));
+    for (int k = 0; k < 4; ++k) {
+      PetscCallCeed(ceed, CeedQFunctionAddInput(qf, names[k], 4, CEED_EVAL_NONE));
+    }
+    PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "inverse", 16, CEED_EVAL_NONE));
+    PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, &d->op_invert));
+    PetscCallCeed(ceed, CeedOperatorSetField(d->op_invert, names[0], restr_4, CEED_BASIS_NONE, CEED_VECTOR_ACTIVE));
+    for (int k = 1; k < 4; ++k) {
+      PetscCallCeed(ceed, CeedOperatorSetField(d->op_invert, names[k], restr_4, CEED_BASIS_NONE, d->z[k]));
+    }
+    PetscCallCeed(ceed, CeedOperatorSetField(d->op_invert, "inverse", restr_16, CEED_BASIS_NONE, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+  }
+
+  {
+    CeedQFunction qf;
+    PetscCall(create_qfunction(ceed, molho_qf_apply_blocks, nullptr, &qf));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "x", 4, CEED_EVAL_NONE));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "blocks", 16, CEED_EVAL_NONE));
+    PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "y", 4, CEED_EVAL_NONE));
+    PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, &d->op_apply_blocks));
+    PetscCallCeed(ceed, CeedOperatorSetField(d->op_apply_blocks, "x", restr_4, CEED_BASIS_NONE, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedOperatorSetField(d->op_apply_blocks, "blocks", restr_16, CEED_BASIS_NONE, d->inverse));
+    PetscCallCeed(ceed, CeedOperatorSetField(d->op_apply_blocks, "y", restr_4, CEED_BASIS_NONE, CEED_VECTOR_ACTIVE));
+    PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+  }
+
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_4));
+  PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_16));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 /*! Create libCEED objects for the grid of `app` using the Ceed `ceed`. */
 PetscErrorCode setup(MolhoApp *app, Ceed ceed, bool jacobian_only);
 
@@ -612,6 +763,20 @@ PetscErrorCode molho_ceed_destroy(MolhoApp *app) {
   PetscCall(VecDestroy(&d->B_mask));
   PetscCall(VecDestroy(&d->B_ones));
   PetscCall(DMDestroy(&d->da_b));
+  PetscCall(VecDestroy(&d->Z_local));
+  for (int k = 0; k < 4; ++k) {
+    PetscCall(VecDestroy(&d->color[k]));
+    PetscCall(VecDestroy(&d->component[k]));
+    PetscCall(VecDestroy(&d->Z[k]));
+    PetscCall(VecDestroy(&d->Z_mask[k]));
+    PetscCall(VecDestroy(&d->Z_ones[k]));
+    CeedVectorDestroy(&d->z[k]);
+  }
+  CeedVectorDestroy(&d->inverse);
+  CeedVectorDestroy(&d->gx);
+  CeedVectorDestroy(&d->gy);
+  CeedOperatorDestroy(&d->op_invert);
+  CeedOperatorDestroy(&d->op_apply_blocks);
 
   CeedVectorDestroy(&d->blocks);
   CeedVectorDestroy(&d->x);
@@ -728,6 +893,8 @@ PetscErrorCode molho_ceed_create_shell(MolhoApp *app, Mat *A) {
   PetscCall(MatSetBlockSize(*A, 4));
   PetscCall(MatSetOption(*A, MAT_SYMMETRIC, PETSC_TRUE));
   PetscCall(PetscObjectComposeFunction((PetscObject)*A, PBJACOBI_SPMV_GET_BLOCKS, get_blocks));
+  PetscCall(PetscObjectComposeFunction((PetscObject)*A, PBJACOBI_SPMV_SETUP, smoother_setup));
+  PetscCall(PetscObjectComposeFunction((PetscObject)*A, PBJACOBI_SPMV_APPLY, smoother_apply));
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -833,6 +1000,109 @@ PetscErrorCode molho_ceed_diagonal_blocks(MolhoApp *app, Vec *result) {
   PetscCall(VecAXPY(d->B, 1.0, d->B_ones));
 
   *result = d->B;
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*!
+ * Point-block Jacobi for the Jacobian linearized at the current state (set by
+ * molho_ceed_jacobian()) without a matrix and without work on the host.
+ *
+ * The four nodes of an element have four different colours (see setup_probing()), so the
+ * Jacobian applied to a vector that is 1 in the component c at all nodes of one colour
+ * (and 0 elsewhere) gives, at the nodes of that colour, the column c of their diagonal
+ * blocks. 16 applications (4 colours, 4 components) give all blocks; libCEED's assembly of
+ * the block diagonal costs about as much as a third of an assembly of the whole matrix.
+ *
+ * Prescribed degrees of freedom are treated as in mult(): with the mask M and the scaling
+ * factor s the operator is M J M + s (I - M).
+ */
+PetscErrorCode molho_ceed_smoother_setup(MolhoApp *app, PetscBool *done) {
+  PetscFunctionBeginUser;
+  MolhoCeed *d    = app->ceed;
+  Ceed       ceed = d->ceed;
+
+  *done = PETSC_FALSE;
+  if (not app->probe_blocks) {
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+  if (not d->probing_ready) {
+    PetscCall(setup_probing(app));
+  }
+  if (not d->probing_available) {
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+
+  // columns of diagonal blocks
+  for (int c = 0; c < 4; ++c) {
+    PetscCall(VecZeroEntries(d->Z_local));
+    if (d->op_jacobian != nullptr) {
+      for (int k = 0; k < 4; ++k) {
+        PetscCall(VecPointwiseMult(d->X_local, d->color[k], d->component[c]));
+        PetscCall(apply(d, d->op_jacobian, d->X_local, d->Y_local));
+        PetscCall(VecPointwiseMult(d->Y_local, d->Y_local, d->color[k]));
+        PetscCall(VecAXPY(d->Z_local, 1.0, d->Y_local));
+      }
+      d->jacobian_applied = true;
+    }
+    // add contributions of elements owned by other ranks
+    PetscCall(VecZeroEntries(d->Z[c]));
+    PetscCall(DMLocalToGlobal(app->da, d->Z_local, ADD_VALUES, d->Z[c]));
+    PetscCall(VecPointwiseMult(d->Z[c], d->Z[c], d->Z_mask[c]));
+    PetscCall(VecAXPY(d->Z[c], 1.0, d->Z_ones[c]));
+  }
+
+  // invert
+  if (d->op_invert != nullptr) {
+    PetscMemType       mem_type[4];
+    const PetscScalar *z[4];
+    for (int k = 0; k < 4; ++k) {
+      PetscCall(VecGetArrayReadAndMemType(d->Z[k], &z[k], &mem_type[k]));
+      PetscCallCeed(ceed, CeedVectorSetArray(d->z[k], ceed_mem_type(mem_type[k]), CEED_USE_POINTER, (CeedScalar *)z[k]));
+    }
+    PetscCallCeed(ceed, CeedOperatorApply(d->op_invert, d->z[0], d->inverse, CEED_REQUEST_IMMEDIATE));
+    for (int k = 0; k < 4; ++k) {
+      PetscCallCeed(ceed, CeedVectorTakeArray(d->z[k], ceed_mem_type(mem_type[k]), NULL));
+      PetscCall(VecRestoreArrayReadAndMemType(d->Z[k], &z[k]));
+    }
+
+    // a singular block
+    CeedScalar norm = 0.0;
+    PetscCallCeed(ceed, CeedVectorNorm(d->inverse, CEED_NORM_1, &norm));
+    PetscCheck(not PetscIsInfOrNanReal(norm), PETSC_COMM_SELF, PETSC_ERR_MAT_LU_ZRPVT,
+               "a singular diagonal block of the Jacobian (level %d)", (int)app->level);
+  }
+
+  *done = PETSC_TRUE;
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Multiply by the inverse of the block diagonal computed by molho_ceed_smoother_setup(). */
+PetscErrorCode molho_ceed_smoother_apply(MolhoApp *app, Vec X, Vec Y) {
+  PetscFunctionBeginUser;
+  MolhoCeed *d = app->ceed;
+
+  if (d->op_apply_blocks == nullptr) {
+    // no nodes on this rank
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+
+  PetscMemType       x_mem_type, y_mem_type;
+  const PetscScalar *x;
+  PetscScalar       *y;
+
+  PetscCall(VecGetArrayReadAndMemType(X, &x, &x_mem_type));
+  PetscCall(VecGetArrayWriteAndMemType(Y, &y, &y_mem_type));
+
+  PetscCallCeed(d->ceed, CeedVectorSetArray(d->gx, ceed_mem_type(x_mem_type), CEED_USE_POINTER, (CeedScalar *)x));
+  PetscCallCeed(d->ceed, CeedVectorSetArray(d->gy, ceed_mem_type(y_mem_type), CEED_USE_POINTER, y));
+
+  PetscCallCeed(d->ceed, CeedOperatorApply(d->op_apply_blocks, d->gx, d->gy, CEED_REQUEST_IMMEDIATE));
+
+  PetscCallCeed(d->ceed, CeedVectorTakeArray(d->gx, ceed_mem_type(x_mem_type), NULL));
+  PetscCallCeed(d->ceed, CeedVectorTakeArray(d->gy, ceed_mem_type(y_mem_type), NULL));
+
+  PetscCall(VecRestoreArrayReadAndMemType(X, &x));
+  PetscCall(VecRestoreArrayWriteAndMemType(Y, &y));
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 

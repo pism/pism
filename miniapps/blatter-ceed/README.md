@@ -300,7 +300,8 @@ python scripts/molho-vs-blatter.py build --np 4
 | `-problem` | `ismip_hom_a` ... `ismip_hom_d`, `slab` (an inclined slab; exact solution), `manufactured` (a manufactured solution; periodic) |
 | `-assembly`, `-ceed`, `-jacobian_mf`, `-picard`, `-verify`, `-verify_only` | as for `blatter` |
 | `-ssa` | set the deformational velocity to zero: the SSA |
-| `-mg_matrix_free` | libCEED, with `-molho_pc_type mg`: no assembled Jacobian except on the coarsest level. Jacobians are applied matrix-free, smoothers get their diagonal blocks from libCEED, operators of coarse levels are computed on coarse grids. Half the memory; slower on CPUs (section 7.9 of the notes) |
+| `-mg_matrix_free` | libCEED, with `-molho_pc_type mg`: no assembled Jacobian except on the coarsest level. Jacobians are applied matrix-free, smoothers get their diagonal blocks from libCEED, operators of coarse levels are computed on coarse grids. Much less memory (a quarter on CPUs; 3.4 times less on a GPU with `-mg_probe_blocks 0`); slower on CPUs (section 7.9 of the notes) |
+| `-mg_probe_blocks` | smoothers of matrix-free levels: get diagonal blocks from 16 applications of the Jacobian to "coloured" vectors and invert and apply them with libCEED, all on the device (default: `true`; `false`: libCEED assembles the block diagonal and the host inverts it, which is faster on CPUs and needs twice the memory) |
 | `-coarse_inputs` | how coarse grids get ice thickness, hardness and yield stress from the next finer grid: `average` (default) or `injection` |
 | `-verify_levels n` | with `-verify`: check Jacobians and diagonal blocks on `n - 1` coarser grids, too |
 | `-beta_max` | ISMIP-HOM: upper limit of basal resistance, Pa a/m (default: `1e8`; see below) |
@@ -360,7 +361,7 @@ src/
     problems.cc             ISMIP-HOM (using problems.cc above), slab, manufactured solution
     native.cc               element loops (Q1 quadrilaterals, written like PISM's SSAFEM)
     ceed.cc                 libCEED: restriction, operators, residual, Jacobian (matrix-free, COO),
-                            diagonal blocks for smoothers
+                            point-block Jacobi without a matrix
     qfunctions.c            compiles MOLHO QFunctions
 scripts/
   make_reference.py         runs PISM (Python bindings) to create tests/reference/*

@@ -149,6 +149,7 @@ PetscErrorCode molho_level(MolhoApp *app, DM da, MolhoApp **result) {
   l->use_picard    = app->use_picard;
   l->ssa           = app->ssa;
   l->ceed_assembly = app->ceed_assembly;
+  l->probe_blocks  = app->probe_blocks;
   l->fine          = app;
   l->level         = level;
   l->da            = da;
