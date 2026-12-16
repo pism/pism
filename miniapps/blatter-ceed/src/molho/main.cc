@@ -28,11 +28,18 @@ static const char help[] =
     "  -ceed <resource>    libCEED resource, e.g. /cpu/self or /gpu/cuda (default: /cpu/self)\n"
     "  -jacobian_mf        (ceed) apply the Jacobian matrix-free; the assembled matrix is used\n"
     "                      to build the preconditioner\n"
+    "  -mg_matrix_free     (ceed, with -molho_pc_type mg) no assembled Jacobian except on the\n"
+    "                      coarsest level: Jacobians are applied matrix-free, smoothers get\n"
+    "                      diagonal blocks from libCEED, operators of coarse levels are\n"
+    "                      computed on coarse grids (-molho_pc_mg_galerkin none)\n"
+    "  -coarse_inputs <t>  how coarse grids get ice thickness, hardness and yield stress from\n"
+    "                      the next finer grid: average (default) or injection\n"
     "  -picard             use the Picard linearization instead of Newton's method\n"
     "  -ssa                set the deformational velocity to zero: this is the SSA\n"
     "  -beta_max <value>   (ISMIP-HOM) upper limit of the basal resistance, Pa a/m (default: 1e8)\n"
     "  -verify             compare native and libCEED residuals and Jacobians at a random state\n"
     "  -verify_only        stop after -verify (no solve)\n"
+    "  -verify_levels <n>  with -verify: check Jacobians on n - 1 coarser grids, too\n"
     "  -fix_level_block_sizes <b>  set block sizes of coarse-level operators of PCMG (default:\n"
     "                      true; works around a PETSc issue with GPU matrices)\n"
     "  -max_error <value>  fail if the error relative to the exact solution exceeds this\n"
@@ -232,6 +239,128 @@ PetscErrorCode verify_operators(MolhoApp *app, PetscReal tolerance, PetscBool *s
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+/*!
+ * Compare Jacobians on the grid of `level` (the finest one or a coarse level of geometric
+ * multigrid): libCEED versus native, matrix-free versus assembled, and the diagonal blocks
+ * computed by libCEED (used by smoothers of matrix-free levels) versus the ones of the
+ * assembled matrix.
+ */
+PetscErrorCode verify_level(MolhoApp *level, PetscReal tolerance, PetscBool *success) {
+  PetscFunctionBeginUser;
+
+  PetscReal scale = 100.0 / seconds_per_year;
+  PetscCall(PetscOptionsGetReal(NULL, NULL, "-verify_scale", &scale, NULL));
+
+  Vec X, dX, Y1, Y2, work;
+  PetscCall(DMCreateGlobalVector(level->da, &X));
+  PetscCall(VecDuplicate(X, &dX));
+  PetscCall(VecDuplicate(X, &Y1));
+  PetscCall(VecDuplicate(X, &Y2));
+  PetscCall(VecDuplicate(X, &work));
+
+  PetscRandom random;
+  PetscCall(PetscRandomCreate(level->comm, &random));
+  PetscCall(PetscRandomSetInterval(random, -1.0, 1.0));
+  PetscCall(PetscRandomSetSeed(random, 2026 + level->level));
+  PetscCall(PetscRandomSeed(random));
+  PetscCall(VecSetRandom(X, random));
+  PetscCall(VecShift(X, 1.5));
+  PetscCall(VecScale(X, scale));
+  PetscCall(VecSetRandom(dX, random));
+  PetscCall(VecScale(dX, scale));
+  PetscCall(PetscRandomDestroy(&random));
+
+  auto report = [&](const char *what, PetscReal value) {
+    bool ok = value <= tolerance; // false for NaN
+    if (not ok) {
+      *success = PETSC_FALSE;
+    }
+    char text[128];
+    snprintf(text, sizeof(text), "level %d (%d x %d): %s", (int)level->level, (int)level->config.Mx,
+             (int)level->config.My, what);
+    return PetscPrintf(level->comm, "verify: %-50s %10.3e %s\n", text, (double)value, ok ? "ok" : "FAILED");
+  };
+
+  Mat J_native, J_ceed, A_ceed;
+  PetscCall(molho_da_create_matrix(level->da, &J_native));
+  PetscCall(native_matrix(level, X, J_native));
+  PetscCall(molho_ceed_create_assembled(level, &J_ceed));
+  PetscCall(molho_ceed_create_shell(level, &A_ceed));
+  PetscCall(molho_ceed_jacobian(NULL, X, A_ceed, J_ceed, level));
+
+  PetscReal difference;
+  PetscCall(matrix_difference(J_native, J_ceed, level->mask, &difference));
+  PetscCall(report("Jacobian, ceed - native", difference));
+  PetscCall(matrix_difference(J_native, J_ceed, level->not_mask, &difference));
+  PetscCall(report("at prescribed nodes", difference));
+
+  PetscCall(MatMult(A_ceed, dX, Y1));
+  PetscCall(MatMult(J_ceed, dX, Y2));
+  PetscCall(VecCopy(Y1, work));
+  PetscCall(VecAXPY(work, -1.0, Y2));
+  {
+    PetscReal norm, norm_2;
+    PetscCall(VecNorm(work, NORM_2, &norm));
+    PetscCall(VecNorm(Y2, NORM_2, &norm_2));
+    PetscCall(report("matrix-free - assembled", norm_2 > 0.0 ? norm / norm_2 : norm));
+  }
+
+  // diagonal blocks
+  {
+    const PetscInt     bs = 4;
+    Vec                blocks;
+    const PetscScalar *b;
+    PetscInt           start, end;
+    PetscReal          local[2] = { 0.0, 0.0 }, global[2] = { 0.0, 0.0 }; // largest difference and value
+    PetscCall(molho_ceed_diagonal_blocks(level, &blocks));
+    PetscCall(VecGetArrayRead(blocks, &b));
+    PetscCall(MatGetOwnershipRange(J_ceed, &start, &end));
+    for (PetscInt first = start; first < end; first += bs) {
+      const PetscInt rows[bs] = { first, first + 1, first + 2, first + 3 };
+      PetscScalar    values[bs * bs];
+      PetscCall(MatGetValues(J_ceed, bs, rows, bs, rows, values));
+      for (PetscInt k = 0; k < bs * bs; ++k) {
+        local[0] = PetscMax(local[0], PetscAbsScalar(values[k] - b[(first - start) * bs + k]));
+        local[1] = PetscMax(local[1], PetscAbsScalar(values[k]));
+      }
+    }
+    PetscCall(VecRestoreArrayRead(blocks, &b));
+    PetscCallMPI(MPI_Allreduce(local, global, 2, MPIU_REAL, MPIU_MAX, level->comm));
+    PetscCall(report("diagonal blocks, ceed - assembled", global[1] > 0.0 ? global[0] / global[1] : global[0]));
+  }
+
+  PetscCall(MatDestroy(&J_native));
+  PetscCall(MatDestroy(&J_ceed));
+  PetscCall(MatDestroy(&A_ceed));
+  PetscCall(VecDestroy(&X));
+  PetscCall(VecDestroy(&dX));
+  PetscCall(VecDestroy(&Y1));
+  PetscCall(VecDestroy(&Y2));
+  PetscCall(VecDestroy(&work));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Run verify_level() on the finest grid and `n_levels - 1` grids created by coarsening. */
+PetscErrorCode verify_levels(MolhoApp *app, PetscInt n_levels, PetscReal tolerance, PetscBool *success) {
+  PetscFunctionBeginUser;
+  DM da = app->da;
+  PetscCall(PetscObjectReference((PetscObject)da));
+  for (PetscInt k = 0; k < n_levels; ++k) {
+    MolhoApp *level;
+    PetscCall(molho_level(app, da, &level));
+    PetscCall(verify_level(level, tolerance, success));
+
+    if (k + 1 < n_levels) {
+      DM coarse;
+      PetscCall(DMCoarsen(da, MPI_COMM_NULL, &coarse));
+      PetscCall(DMDestroy(&da));
+      da = coarse;
+    }
+  }
+  PetscCall(DMDestroy(&da));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 /*! Report the size of the solution and (if available) the error. */
 PetscErrorCode report_solution(MolhoApp *app, Vec X, PetscReal max_error, PetscBool *success) {
   PetscFunctionBeginUser;
@@ -325,8 +454,10 @@ PetscErrorCode run(PetscBool *success) {
   char problem_name[256] = "ismip_hom_a", assembly[64] = "native", resource[PETSC_MAX_PATH_LEN] = "/cpu/self",
        output[PETSC_MAX_PATH_LEN] = "";
   PetscBool matrix_free = PETSC_FALSE, picard = PETSC_FALSE, ssa = PETSC_FALSE, verify = PETSC_FALSE,
-            verify_only = PETSC_FALSE, save = PETSC_FALSE;
+            verify_only = PETSC_FALSE, save = PETSC_FALSE, mg_matrix_free = PETSC_FALSE;
   PetscReal verify_tolerance = 1e-10, max_error = 0.0;
+  PetscInt  n_verify_levels = 1;
+  char      coarse_inputs[64] = "average";
 
   PetscCall(register_pbjacobi_spmv());
 
@@ -336,6 +467,9 @@ PetscErrorCode run(PetscBool *success) {
   PetscCall(PetscOptionsGetString(NULL, NULL, "-ceed", resource, sizeof(resource), NULL));
   PetscCall(PetscOptionsGetString(NULL, NULL, "-o", output, sizeof(output), &save));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-jacobian_mf", &matrix_free, NULL));
+  PetscCall(PetscOptionsGetBool(NULL, NULL, "-mg_matrix_free", &mg_matrix_free, NULL));
+  PetscCall(PetscOptionsGetString(NULL, NULL, "-coarse_inputs", coarse_inputs, sizeof(coarse_inputs), NULL));
+  PetscCall(PetscOptionsGetInt(NULL, NULL, "-verify_levels", &n_verify_levels, NULL));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-picard", &picard, NULL));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-ssa", &ssa, NULL));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-verify", &verify, NULL));
@@ -351,9 +485,16 @@ PetscErrorCode run(PetscBool *success) {
   PetscCheck(use_ceed or strcmp(assembly, "native") == 0, app.comm, PETSC_ERR_ARG_WRONG,
              "invalid -assembly %s (expected native or ceed)", assembly);
 
-  app.physics    = molho_physics(app.config);
-  app.use_picard = (picard == PETSC_TRUE);
-  app.ssa        = (ssa == PETSC_TRUE);
+  PetscCheck(strcmp(coarse_inputs, "average") == 0 or strcmp(coarse_inputs, "injection") == 0, app.comm,
+             PETSC_ERR_ARG_WRONG, "invalid -coarse_inputs %s (expected average or injection)", coarse_inputs);
+  PetscCheck(use_ceed or not mg_matrix_free, app.comm, PETSC_ERR_ARG_WRONG, "-mg_matrix_free needs -assembly ceed");
+
+  app.physics        = molho_physics(app.config);
+  app.use_picard     = (picard == PETSC_TRUE);
+  app.ssa            = (ssa == PETSC_TRUE);
+  app.ceed_assembly  = use_ceed;
+  app.mg_matrix_free = (mg_matrix_free == PETSC_TRUE);
+  app.inject_inputs  = (strcmp(coarse_inputs, "injection") == 0);
   try {
     app.problem = molho_create_problem(problem_name, app.config, app.physics, app.ssa);
   } catch (std::exception &e) {
@@ -375,6 +516,7 @@ PetscErrorCode run(PetscBool *success) {
 
   if (verify) {
     PetscCall(verify_operators(&app, verify_tolerance, success));
+    PetscCall(verify_levels(&app, n_verify_levels, verify_tolerance, success));
   }
 
   if (not verify_only) {
@@ -408,11 +550,11 @@ PetscErrorCode run(PetscBool *success) {
     // This is "pbjacobi_spmv" (pbjacobi.cc) and not PETSc's "pbjacobi": the latter fails
     // with GPU matrices on more than one rank (PETSc 3.26.2).
     //
-    // Geometric multigrid (-molho_pc_type mg) uses Galerkin coarse operators: residuals
-    // and Jacobians are implemented for the finest grid only. These operators would lose
-    // their block size with GPU matrices on one rank (PETSc 3.26.2), which would turn
-    // point-block Jacobi into Jacobi on coarse levels: see molho_create_interpolation()
-    // in grid.cc.
+    // Geometric multigrid (-molho_pc_type mg) uses Galerkin coarse operators by default.
+    // These operators would lose their block size with GPU matrices on one rank (PETSc
+    // 3.26.2), which would turn point-block Jacobi into Jacobi on coarse levels: see
+    // molho_create_interpolation() in grid.cc. With -molho_pc_mg_galerkin none Jacobians
+    // are computed on coarse grids instead (levels.cc); -mg_matrix_free needs this.
     {
       KSP ksp;
       PC  pc;
@@ -425,7 +567,17 @@ PetscErrorCode run(PetscBool *success) {
       PetscCall(PetscOptionsGetString(NULL, prefix, "-pc_type", pc_type, sizeof(pc_type), NULL));
       PetscCall(PetscOptionsHasName(NULL, prefix, "-pc_mg_galerkin", &set));
       if (strcmp(pc_type, "mg") == 0 and not set) {
-        PetscCall(PetscOptionsSetValue(NULL, "-molho_pc_mg_galerkin", "both"));
+        PetscCall(PetscOptionsSetValue(NULL, "-molho_pc_mg_galerkin", app.mg_matrix_free ? "none" : "both"));
+      }
+      if (app.mg_matrix_free) {
+        char      galerkin[64] = "none";
+        PetscInt  levels       = 1;
+        PetscCall(PetscOptionsGetString(NULL, prefix, "-pc_mg_galerkin", galerkin, sizeof(galerkin), NULL));
+        PetscCall(PetscOptionsGetInt(NULL, prefix, "-pc_mg_levels", &levels, NULL));
+        PetscCheck(strcmp(pc_type, "mg") == 0 and levels > 1 and strcmp(galerkin, "none") == 0, app.comm,
+                   PETSC_ERR_ARG_WRONG,
+                   "-mg_matrix_free needs -molho_pc_type mg with at least 2 levels (-molho_pc_mg_levels) and "
+                   "-molho_pc_mg_galerkin none");
       }
       PetscCall(PetscOptionsHasName(NULL, prefix, "-mg_levels_pc_type", &set));
       if (not set) {
@@ -460,6 +612,7 @@ PetscErrorCode run(PetscBool *success) {
     PetscCall(VecDestroy(&X));
   }
 
+  PetscCall(molho_destroy_levels(&app));
   PetscCall(molho_ceed_destroy(&app));
   PetscCall(molho_destroy_grid(&app));
   PetscFunctionReturn(PETSC_SUCCESS);

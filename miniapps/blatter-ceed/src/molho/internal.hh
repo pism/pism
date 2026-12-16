@@ -77,6 +77,22 @@ struct MolhoCeed {
   //! values; `coo_ones` is zero except for the diagonal at prescribed degrees of freedom
   //! (MolhoApp::prescribed_scale)
   CeedVector coo_values = nullptr, coo_ones = nullptr;
+  //! true if the sparsity pattern was computed (it is needed by assembled matrices only)
+  bool coo_ready = false;
+  ///@}
+
+  /*! @name Diagonal blocks of the Jacobian (matrix-free levels, see
+   *  molho_ceed_diagonal_blocks())
+   */
+  ///@{
+  //! a grid with 16 values per node
+  DM da_b = nullptr;
+  //! blocks: a local vector (written by libCEED) and a global one
+  Vec B_local = nullptr, B = nullptr;
+  //! prescribed degrees of freedom: blocks are multiplied by `B_mask`, then `B_ones` is added
+  Vec B_mask = nullptr, B_ones = nullptr;
+  //! wrapper of `B_local`
+  CeedVector blocks = nullptr;
   ///@}
 };
 

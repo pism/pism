@@ -1325,7 +1325,7 @@ setup includes the coarse Jacobians and is not comparable.)
 - Ice margins, Dirichlet boundaries, real geometries.
 - A comparison of `-ssa` to PISM's SSAFEM on the same problem. (The SSA mode is checked by
   the slab and by the manufactured solution.)
-- Coarse-grid operators assembled on coarse grids.
+- Matrix-free multigrid (section 7.9) on GPUs.
 
 ### 7.8 On GPUs
 
@@ -1477,6 +1477,107 @@ existed then, with PETSc's `pbjacobi` as the default smoother): **75 of 86 pass*
   in the first Galerkin product of GAMG (`MatPtAP()` in `PCGAMGCreateLevel_GAMG()`),
   i.e. the work buffers of section 6.8 again. Scaling the 500 x 500 peak gives about
   1.7 million unknowns (650 x 650 nodes) for one card.
+
+### 7.9 Multigrid without matrix products: operators on coarse grids, matrix-free levels
+
+GLIDE (the code this MOLHO form comes from) never assembles a matrix: it applies its
+operator on each grid of a multigrid hierarchy and gets coefficients of coarse grids by
+averaging the ones of the next finer grid. The geometric multigrid variant here
+(`-molho_pc_type mg`) did the opposite: one assembled Jacobian and Galerkin products
+`P^T A P` for all coarse levels. On GPUs that is where the memory goes, where the setup
+time goes (section 7.6) and where `MatPtAP()` fails (`petsc-5`). Two alternatives now
+exist; both compute operators of coarse levels on coarse grids
+(`-molho_pc_mg_galerkin none`, `src/molho/levels.cc`):
+
+- **assembled on all levels** (`-molho_pc_mg_galerkin none`, both assembly paths): no
+  matrix products except inside GAMG on the coarsest level;
+- **matrix-free** (`-mg_matrix_free`, libCEED): a matrix on the coarsest level only (for
+  GAMG). On the other levels the Jacobian is applied by libCEED (the operator of
+  `-jacobian_mf`), and the point-block Jacobi smoother gets its 4 x 4 diagonal blocks from
+  `CeedOperatorLinearAssemblePointBlockDiagonal()`.
+
+How it works:
+
+- PETSc asks for the operator of a coarse level by calling the Jacobian callback of the
+  SNES with the coarse grid and the solution restricted to it
+  (`KSPComputeOperators_SNES()`). Each coarse grid gets its own context (`MolhoApp`: grid,
+  inputs, masks, libCEED operators), created the first time it is needed, so the code
+  computing Jacobians is the same on all levels.
+- Inputs (thickness, hardness, yield stress) are restricted from the next finer grid:
+  weighted averages (the transpose of the bilinear interpolation, scaled to preserve
+  constants; the default) or injection (`-coarse_inputs injection`). They are not
+  recomputed from a formula: a model has them on its own grid only.
+- PETSc gets the matrix of a level from `DMCreateMatrix()`. The coarsening hook replaces
+  this function of coarse grids: it returns a matrix with libCEED's sparsity pattern or a
+  matrix-free operator. A coarse grid does not know the grid it was created from, so the
+  hook records that, too.
+- PETSc evaluates the residual on a coarse grid before it asks for the Jacobian and
+  ignores the result. Jacobians here do not need that call, so it does nothing on coarse
+  grids.
+- A matrix-free operator gives its diagonal blocks to `pbjacobi_spmv` through a function
+  attached to the matrix (`PBJACOBI_SPMV_GET_BLOCKS` in `blatter.hh`). libCEED writes the
+  blocks to a vector with 16 values per node (on the GPU if vectors are there);
+  contributions of elements owned by other ranks are added, prescribed degrees of freedom
+  are handled as in the operator, and the smoother inverts the blocks as before.
+- The sparsity pattern of libCEED (`CeedOperatorLinearAssembleSymbolic()`) is now computed
+  only for levels that have a matrix.
+
+Checks (laptop):
+
+- `-verify -verify_levels 3`: on each of three levels the Jacobian assembled by libCEED
+  equals the native one to `2e-15`, the matrix-free product equals the assembled one to
+  `3e-16`, and libCEED's diagonal blocks equal the ones of the assembled matrix to
+  `9e-16` (1 and 3 ranks, with `-ssa`, both ways to restrict inputs; tests
+  `molho.levels.*`).
+- The three variants of "operators on coarse grids" (native assembled, libCEED assembled,
+  matrix-free) are one preconditioner: same iteration counts and solutions (tests
+  `molho.matrix_free.*`).
+- Against Galerkin coarse operators, ISMIP-HOM at 1 km spacing, 160 x 160, 3 levels, GAMG
+  on the coarsest, SNES rtol 1e-6, KSP rtol 1e-5 (SNES / KSP iterations):
+
+  | | Galerkin | on coarse grids, assembled | matrix-free |
+  |---|---|---|---|
+  | A, 1 rank | 7 / 33 | 7 / 33 | 7 / 33 |
+  | A, 6 ranks | 7 / 33 | 7 / 33 | 7 / 33 |
+  | C, 1 rank | 7 / 62 | 7 / 63 | 7 / 63 |
+  | C, 6 ranks | 7 / 62 | 7 / 61 | 7 / 61 |
+
+  Maximum speeds agree to 9 digits. Coarse operators from averaged inputs are as good as
+  Galerkin products here (periodic, no margins).
+- No memory leaks (`-malloc_dump`); all 573 tests pass.
+
+Cost on CPUs: ISMIP-HOM C at 1 km spacing, 4 levels, GAMG on the coarsest, libCEED
+`/cpu/self/opt/blocked`, the laptop of section 6.1 (times in seconds; memory: the sum of
+the largest resident sizes of all ranks):
+
+| | SNES / KSP | solve | linear solves | PC setup | Jacobians | memory |
+|---|---|---|---|---|---|---|
+| 400 x 400, 6 ranks: Galerkin | 7 / 62 | 3.9 | 1.6 | 0.9 | 1.2 | 4.6 GB |
+| on coarse grids, assembled | 7 / 58 | 3.9 | 1.5 | 1.1 | 1.6 | 4.9 GB |
+| matrix-free | 7 / 58 | 7.5 | 4.8 | 2.5 | 0.03 | 2.3 GB |
+| 800 x 800, 6 ranks: Galerkin | 7 / 61 | 15.0 | 6.2 | 3.5 | 5.0 | 17.4 GB |
+| on coarse grids, assembled | 7 / 58 | 15.3 | 5.9 | 4.2 | 6.4 | 18.8 GB |
+| matrix-free | 7 / 58 | 29.9 | 19.5 | 9.7 | 0.10 | 8.4 GB |
+| 800 x 800, 1 rank: Galerkin | 7 / 61 | 62.0 | 19.7 | 13.9 | 26.6 | 14.8 GB |
+| matrix-free | 7 / 60 | 155.6 | 103.1 | 49.2 | 0.42 | 8.0 GB |
+
+- Assembling on coarse grids costs the same as Galerkin products on CPUs (the Jacobians
+  of coarse levels replace the products) and needs no `MatPtAP()` outside of GAMG.
+- Matrix-free: half the memory and twice (6 ranks) to 2.5 times (1 rank) the time. A
+  matrix-free product costs about 5 times an assembled one: Q1 elements are the worst
+  case for matrix-free methods on CPUs (36 nonzeros per row is little, and the kernel
+  re-interpolates the state and re-evaluates the viscosity and the sliding law at each
+  quadrature point in every product). Half of the setup is the block diagonal from
+  libCEED (4.6 of 9.7 s; 21 calls), which costs a third of a full assembly; the rest is
+  mostly the eigenvalue estimates of the Chebyshev smoothers (matrix-free products
+  again).
+- So on CPUs this is a way to save memory, not time. On GPUs the balance may differ
+  (Jacobian assembly, `MatPtAP()`, the copy of matrix values to the host for the
+  smoother and 5.7 s of `MatSetPreallocationCOO()` go away; a product has to compete
+  with cuSPARSE): not measured yet.
+- If products matter on GPUs: store the linearization at quadrature points once per
+  Newton step (viscosity, sliding coefficient and their derivatives) instead of
+  recomputing it in every product.
 
 ## 8. Open questions
 

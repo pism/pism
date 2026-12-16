@@ -55,6 +55,7 @@ add_executable(blatter src/main.cc)
 add_executable(molho
   src/molho/main.cc
   src/molho/grid.cc
+  src/molho/levels.cc
   src/molho/problems.cc
   src/molho/native.cc
   src/molho/ceed.cc

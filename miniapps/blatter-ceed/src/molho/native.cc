@@ -129,20 +129,21 @@ Point evaluate(const MolhoApp &app, const Element &E, int q, PetscInt i, PetscIn
   return r;
 }
 
-/*! Stop if PETSc asks for an operator on a different (coarser) grid. */
-PetscErrorCode check_grid(DMDALocalInfo *info, MolhoApp *app) {
-  PetscFunctionBeginUser;
-  PetscCheck(info->mx == app->config.Mx and info->my == app->config.My, app->comm, PETSC_ERR_SUP,
-             "MOLHO operators are available on the finest grid only: use Galerkin coarse operators "
-             "(-molho_pc_mg_galerkin both)");
-  PetscFunctionReturn(PETSC_SUCCESS);
-}
-
 } // end of the anonymous namespace
 
 PetscErrorCode molho_native_function(DMDALocalInfo *info, const MolhoField **x, MolhoField **f, MolhoApp *app) {
   PetscFunctionBeginUser;
-  PetscCall(check_grid(info, app));
+  if (info->da != app->da) {
+    // A coarse grid of geometric multigrid: PETSc evaluates the residual before it asks
+    // for the Jacobian (KSPComputeOperators_SNES()) and ignores the result. Jacobians
+    // here do not depend on that, so there is nothing to compute.
+    for (PetscInt j = info->ys; j < info->ys + info->ym; j++) {
+      for (PetscInt i = info->xs; i < info->xs + info->xm; i++) {
+        f[j][i] = MolhoField{};
+      }
+    }
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
 
   const MolhoContext &ctx     = app->physics;
   const double        scaling = ctx.physics.scaling, rho_g = ctx.physics.rho_ice_g, k1 = ctx.kappa1, k2 = ctx.kappa2;
@@ -226,9 +227,15 @@ PetscErrorCode molho_native_function(DMDALocalInfo *info, const MolhoField **x, 
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+/*! `app`: the context of the finest grid or of a coarse level; `info` describes the grid
+ *  the Jacobian is needed on (PETSc calls this for coarse grids of geometric multigrid,
+ *  see levels.cc).
+ */
 PetscErrorCode molho_native_jacobian(DMDALocalInfo *info, const MolhoField **x, Mat A, Mat J, MolhoApp *app) {
   PetscFunctionBeginUser;
-  PetscCall(check_grid(info, app));
+  if (info->da != app->da) {
+    PetscCall(molho_level(app->fine != nullptr ? app->fine : app, info->da, &app));
+  }
 
   const MolhoContext &ctx     = app->physics;
   const double        scaling = ctx.physics.scaling, k1 = ctx.kappa1, k2 = ctx.kappa2;

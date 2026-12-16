@@ -10,6 +10,10 @@
 #   molho.pair.*    libCEED versus native: solutions and iteration counts, same solver options
 #   molho.smoothers.* the point-block Jacobi smoother implemented here versus PETSc's
 #   molho.block_sizes.* geometric multigrid: coarse operators that lost their block size
+#   molho.levels.*  libCEED versus native on coarse grids of geometric multigrid: Jacobians
+#                   (assembled and matrix-free) and diagonal blocks used by smoothers
+#   molho.matrix_free.* geometric multigrid with operators computed on coarse grids:
+#                   assembled (native, libCEED) versus matrix-free (-mg_matrix_free)
 #
 # Uses BLATTER_CEED_BACKENDS and BLATTER_TEST_OPTIONS (see ../CMakeLists.txt). On a GPU add
 # "-molho_dm_vec_type;cuda;-molho_dm_mat_type;aijcusparse" to BLATTER_TEST_OPTIONS.
@@ -148,6 +152,42 @@ endforeach()
 foreach(np 1 2)
   molho_run(pair manufactured:mg:np${np} ${np} manufactured --ksp-slack 2 --
     -ceed ${default_backend} ${molho_mg})
+endforeach()
+
+# Coarse grids of geometric multigrid (../../src/molho/levels.cc): operators on three
+# levels, with inputs averaged or injected from the next finer grid. ISMIP-HOM grids need
+# an even number of nodes to be coarsened (periodic).
+set(molho_64 -Mx 64 -My 64 -dx 156.25 -dy 156.25)
+foreach(np 1 2 3)
+  molho(levels:manufactured:np${np} ${np} manufactured
+    -verify_only -verify_levels 3 -ceed ${default_backend})
+  molho(levels:ismip-hom-a-010:np${np} ${np} ismip-hom-a-010 ${molho_64}
+    -verify_only -verify_levels 3 -ceed ${default_backend})
+  molho(levels:ismip-hom-c-010:ssa:np${np} ${np} ismip-hom-c-010 ${molho_64}
+    -verify_only -verify_levels 3 -ceed ${default_backend} -ssa)
+endforeach()
+molho(levels:ismip-hom-c-010:injection 2 ismip-hom-c-010 ${molho_64}
+  -verify_only -verify_levels 3 -ceed ${default_backend} -coarse_inputs injection)
+foreach(backend ${other_backends})
+  molho(levels:ismip-hom-c-010:${backend} 2 ismip-hom-c-010 ${molho_64}
+    -verify_only -verify_levels 3 -ceed ${backend})
+endforeach()
+
+# Geometric multigrid with operators computed on coarse grids: assembled (native and
+# libCEED) and matrix-free except on the coarsest level (libCEED).
+foreach(np 1 2)
+  molho_run(matrix_free manufactured:np${np} ${np} manufactured --ksp-slack 2 --
+    -ceed ${default_backend} ${molho_mg})
+  molho_run(matrix_free ismip-hom-a-010:np${np} ${np} ismip-hom-a-010 --ksp-slack 2 --
+    -ceed ${default_backend} ${molho_64} ${molho_mg} -molho_mg_coarse_pc_type gamg)
+endforeach()
+molho_run(matrix_free ismip-hom-c-010:ssa 2 ismip-hom-c-010 --ksp-slack 2 --
+  -ceed ${default_backend} ${molho_64} ${molho_mg} -ssa)
+molho_run(matrix_free ismip-hom-c-010:injection 2 ismip-hom-c-010 --ksp-slack 2 --
+  -ceed ${default_backend} ${molho_64} ${molho_mg} -coarse_inputs injection)
+foreach(backend ${other_backends})
+  molho_run(matrix_free ismip-hom-c-010:${backend} 2 ismip-hom-c-010 --ksp-slack 2 --
+    -ceed ${backend} ${molho_64} ${molho_mg})
 endforeach()
 
 # Picard iteration (linear convergence; full steps: see ../CMakeLists.txt)

@@ -30,7 +30,7 @@ See [PORTING_NOTES.md](PORTING_NOTES.md) for what was learned and what a port of
 ```bash
 cmake -S . -B build
 cmake --build build -j
-ctest --test-dir build -j 6            # all 551 tests: about 2 minutes on a 12-core laptop
+ctest --test-dir build -j 6            # all 573 tests: about 2 minutes on a 12-core laptop
 ctest --test-dir build -j 6 -LE long   # skip solves of 3D problems
 ctest --test-dir build -j 6 -R molho   # the MOLHO solver only (108 tests, 15 seconds)
 ```
@@ -300,6 +300,9 @@ python scripts/molho-vs-blatter.py build --np 4
 | `-problem` | `ismip_hom_a` ... `ismip_hom_d`, `slab` (an inclined slab; exact solution), `manufactured` (a manufactured solution; periodic) |
 | `-assembly`, `-ceed`, `-jacobian_mf`, `-picard`, `-verify`, `-verify_only` | as for `blatter` |
 | `-ssa` | set the deformational velocity to zero: the SSA |
+| `-mg_matrix_free` | libCEED, with `-molho_pc_type mg`: no assembled Jacobian except on the coarsest level. Jacobians are applied matrix-free, smoothers get their diagonal blocks from libCEED, operators of coarse levels are computed on coarse grids. Half the memory; slower on CPUs (section 7.9 of the notes) |
+| `-coarse_inputs` | how coarse grids get ice thickness, hardness and yield stress from the next finer grid: `average` (default) or `injection` |
+| `-verify_levels n` | with `-verify`: check Jacobians and diagonal blocks on `n - 1` coarser grids, too |
 | `-beta_max` | ISMIP-HOM: upper limit of basal resistance, Pa a/m (default: `1e8`; see below) |
 | `-max_error` | fail if the error relative to the exact solution (maximum norm) exceeds this |
 | `-o file` | save the solution (PETSc binary, natural ordering, shape `(My, Mx, 4)`: `u`, `v`, `u_d`, `v_d`) |
@@ -314,8 +317,10 @@ Limits:
   basal resistance of `1e16` Pa a/m (ISMIP-HOM A and B as set up by PISM) puts round-off
   errors of the size of the driving stress into the residual. `-beta_max` limits it; the
   default allows about `1e-3` m/year of sliding in A and B.
-- Geometric multigrid (`-molho_pc_type mg`) needs Galerkin coarse operators (set
-  automatically): residuals and Jacobians are implemented on the finest grid only.
+- Geometric multigrid (`-molho_pc_type mg`) uses Galerkin coarse operators unless told
+  otherwise. With `-molho_pc_mg_galerkin none` Jacobians are computed on coarse grids
+  using inputs restricted from the finer grid (`src/molho/levels.cc`); `-mg_matrix_free`
+  needs this and sets it.
 - GPUs (section 7.8 of the notes): all tests pass (operator checks on 1, 2 and 4 ranks,
   solves on 1 and 2). PETSc's
   point-block Jacobi fails with GPU matrices on several ranks, which is why the default
@@ -351,9 +356,11 @@ src/
     main.cc                 options, SNES solve, -verify, error norms, output
     molho.hh                MolhoProblem, MolhoApp, declarations of everything below
     grid.cc                 2D DMDA (4 unknowns per node), nodal inputs
+    levels.cc               coarse grids of geometric multigrid: inputs, matrices
     problems.cc             ISMIP-HOM (using problems.cc above), slab, manufactured solution
     native.cc               element loops (Q1 quadrilaterals, written like PISM's SSAFEM)
-    ceed.cc                 libCEED: restriction, operators, residual, Jacobian (matrix-free, COO)
+    ceed.cc                 libCEED: restriction, operators, residual, Jacobian (matrix-free, COO),
+                            diagonal blocks for smoothers
     qfunctions.c            compiles MOLHO QFunctions
 scripts/
   make_reference.py         runs PISM (Python bindings) to create tests/reference/*

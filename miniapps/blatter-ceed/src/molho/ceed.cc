@@ -25,6 +25,11 @@
  * term of a manufactured solution), and the Jacobian assembled in the COO format.
  *
  * All L-vectors use the numbering of nodes of a DMDA local (ghosted) vector.
+ *
+ * Coarse levels of geometric multigrid (levels.cc) have their own MolhoApp and MolhoCeed
+ * with the Jacobian operator only. A Jacobian is either assembled or applied matrix-free;
+ * in the second case smoothers get its diagonal blocks from libCEED
+ * (molho_ceed_diagonal_blocks()), so no matrix is needed.
  */
 
 #include <cstddef>
@@ -135,7 +140,9 @@ PetscErrorCode create_geometry(MolhoApp *app, CeedVector *result) {
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
-/*! Create the residual operator, its linearization and the load vector. */
+/*! Create the residual operator, its linearization and the load vector. On coarse levels
+ *  (`load` is null): the linearization only.
+ */
 PetscErrorCode setup_operators(MolhoApp *app, const std::vector<CeedInt> &elements, CeedVector geometry,
                                CeedVector load) {
   PetscFunctionBeginUser;
@@ -143,6 +150,8 @@ PetscErrorCode setup_operators(MolhoApp *app, const std::vector<CeedInt> &elemen
   MolhoCeed *d    = app->ceed;
   Ceed       ceed = d->ceed;
   CeedInt    n    = (CeedInt)(elements.size() / 4);
+
+  const bool jacobian_only = (load == nullptr);
 
   CeedElemRestriction restr_u, restr_x, restr_s, restr_fields, restr_qdata;
   CeedBasis           basis_u, basis_x, basis_s, basis_fields;
@@ -185,7 +194,7 @@ PetscErrorCode setup_operators(MolhoApp *app, const std::vector<CeedInt> &elemen
   }
 
   // residual
-  {
+  if (not jacobian_only) {
     CeedQFunction qf;
     PetscCall(create_qfunction(ceed, molho_qf_residual, d->context, &qf));
     PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "u", 4, CEED_EVAL_INTERP));
@@ -231,7 +240,7 @@ PetscErrorCode setup_operators(MolhoApp *app, const std::vector<CeedInt> &elemen
   }
 
   // load: the driving stress
-  {
+  if (not jacobian_only) {
     CeedQFunction qf;
     CeedOperator  op;
     PetscCall(create_qfunction(ceed, molho_qf_driving_stress, d->context, &qf));
@@ -252,7 +261,7 @@ PetscErrorCode setup_operators(MolhoApp *app, const std::vector<CeedInt> &elemen
 
   // load: the source term of a manufactured solution, evaluated at quadrature points on
   // the host and passed to libCEED as data
-  if (app->problem->has_source) {
+  if (not jacobian_only and app->problem->has_source) {
     CeedElemRestriction restr_xq, restr_F;
     CeedVector          xq, F;
 
@@ -339,6 +348,11 @@ PetscErrorCode setup_coo(MolhoApp *app) {
 
   MolhoCeed *d    = app->ceed;
   Ceed       ceed = d->ceed;
+
+  if (d->coo_ready) {
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+  d->coo_ready = true;
 
   ISLocalToGlobalMapping ltog;
   PetscCall(DMGetLocalToGlobalMapping(app->da, &ltog));
@@ -473,15 +487,48 @@ PetscErrorCode mult(Mat A, Vec dX, Vec Y) {
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+/*! Gives the preconditioner "pbjacobi_spmv" diagonal blocks of a matrix-free Jacobian. */
+PetscErrorCode get_blocks(Mat A, Vec *blocks, MatType *type) {
+  PetscFunctionBeginUser;
+  MolhoApp *app;
+  PetscCall(MatShellGetContext(A, &app));
+  PetscCall(molho_ceed_diagonal_blocks(app, blocks));
+  // the type of an assembled Jacobian on this grid (-molho_dm_mat_type)
+  PetscCall(DMGetMatType(app->da, type));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Create libCEED objects for the grid of `app` using the Ceed `ceed`. */
+PetscErrorCode setup(MolhoApp *app, Ceed ceed, bool jacobian_only);
+
 } // end of the anonymous namespace
 
 PetscErrorCode molho_ceed_setup(MolhoApp *app, const char *resource) {
+  PetscFunctionBeginUser;
+  Ceed ceed;
+  PetscCall(ceed_init(resource, &ceed));
+  PetscCall(setup(app, ceed, false));
+  CeedDestroy(&ceed);
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode molho_ceed_setup_level(MolhoApp *app) {
+  PetscFunctionBeginUser;
+  PetscCheck(app->fine != nullptr and app->fine->ceed != nullptr, app->comm, PETSC_ERR_ARG_WRONG,
+             "expected a coarse level of a problem that uses libCEED");
+  PetscCall(setup(app, app->fine->ceed->ceed, true));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+namespace {
+
+PetscErrorCode setup(MolhoApp *app, Ceed parent, bool jacobian_only) {
   PetscFunctionBeginUser;
 
   MolhoCeed *d = new MolhoCeed;
   app->ceed    = d;
 
-  PetscCall(ceed_init(resource, &d->ceed));
+  PetscCallCeed(parent, CeedReferenceCopy(parent, &d->ceed));
   Ceed ceed = d->ceed;
 
   {
@@ -515,17 +562,19 @@ PetscErrorCode molho_ceed_setup(MolhoApp *app, const char *resource) {
   PetscCall(create_element_list(app, elements));
   d->n_elements = elements.size() / 4;
 
-  CeedVector geometry, load;
+  CeedVector geometry, load = nullptr;
   PetscCall(create_geometry(app, &geometry));
-  PetscCallCeed(ceed, CeedVectorCreate(ceed, size, &load));
-  PetscCallCeed(ceed, CeedVectorSetValue(load, 0.0));
+  if (not jacobian_only) {
+    PetscCallCeed(ceed, CeedVectorCreate(ceed, size, &load));
+    PetscCallCeed(ceed, CeedVectorSetValue(load, 0.0));
+  }
 
   if (d->n_elements > 0) {
     PetscCall(setup_operators(app, elements, geometry, load));
   }
 
   // convert the load vector to a PETSc global vector
-  {
+  if (not jacobian_only) {
     const CeedScalar *from;
     PetscScalar      *to;
     PetscCallCeed(ceed, CeedVectorGetArrayRead(load, CEED_MEM_HOST, &from));
@@ -542,10 +591,10 @@ PetscErrorCode molho_ceed_setup(MolhoApp *app, const char *resource) {
 
   PetscCallCeed(ceed, CeedVectorDestroy(&geometry));
   PetscCallCeed(ceed, CeedVectorDestroy(&load));
-
-  PetscCall(setup_coo(app));
   PetscFunctionReturn(PETSC_SUCCESS);
 }
+
+} // end of the anonymous namespace
 
 PetscErrorCode molho_ceed_destroy(MolhoApp *app) {
   PetscFunctionBeginUser;
@@ -558,7 +607,13 @@ PetscErrorCode molho_ceed_destroy(MolhoApp *app) {
   PetscCall(VecDestroy(&d->Y_local));
   PetscCall(VecDestroy(&d->work));
   PetscCall(VecDestroy(&d->load));
+  PetscCall(VecDestroy(&d->B_local));
+  PetscCall(VecDestroy(&d->B));
+  PetscCall(VecDestroy(&d->B_mask));
+  PetscCall(VecDestroy(&d->B_ones));
+  PetscCall(DMDestroy(&d->da_b));
 
+  CeedVectorDestroy(&d->blocks);
   CeedVectorDestroy(&d->x);
   CeedVectorDestroy(&d->y);
   CeedVectorDestroy(&d->state);
@@ -604,9 +659,13 @@ PetscErrorCode molho_ceed_function(SNES snes, Vec X, Vec F, void *ctx) {
   if (snes != NULL) {
     DM da;
     PetscCall(SNESGetDM(snes, &da));
-    PetscCheck(da == app->da, app->comm, PETSC_ERR_SUP,
-               "MOLHO operators are available on the finest grid only: use Galerkin coarse operators "
-               "(-molho_pc_mg_galerkin both)");
+    if (da != app->da) {
+      // A coarse grid of geometric multigrid: PETSc evaluates the residual before it asks
+      // for the Jacobian (KSPComputeOperators_SNES()) and ignores the result. Jacobians
+      // here do not depend on that, so there is nothing to compute.
+      PetscCall(VecZeroEntries(F));
+      PetscFunctionReturn(PETSC_SUCCESS);
+    }
   }
 
   PetscCall(apply_bc(app, X, d->X_local));
@@ -630,18 +689,16 @@ PetscErrorCode molho_ceed_function(SNES snes, Vec X, Vec F, void *ctx) {
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
-/*!
- * Create matrices used by the libCEED path: `J` is the assembled Jacobian, `A` is either
- * a matrix-free operator (if `matrix_free` is set) or another reference to `J`.
- */
-PetscErrorCode molho_ceed_create_matrices(MolhoApp *app, PetscBool matrix_free, Mat *A, Mat *J) {
+PetscErrorCode molho_ceed_create_assembled(MolhoApp *app, Mat *J) {
   PetscFunctionBeginUser;
   MolhoCeed *d = app->ceed;
 
-  // DMCreateMatrix() gives us the right type (-molho_dm_mat_type), sizes and parallel
-  // layout; the sparsity pattern comes from libCEED.
+  PetscCall(setup_coo(app));
+
+  // The DMDA gives us the right type (-molho_dm_mat_type), sizes and parallel layout; the
+  // sparsity pattern comes from libCEED.
   PetscCall(DMSetMatrixPreallocateSkip(app->da, PETSC_TRUE));
-  PetscCall(DMCreateMatrix(app->da, J));
+  PetscCall(molho_da_create_matrix(app->da, J));
   PetscCall(DMSetMatrixPreallocateSkip(app->da, PETSC_FALSE));
   {
     // MatSetPreallocationCOO() is allowed to modify its arguments
@@ -649,21 +706,48 @@ PetscErrorCode molho_ceed_create_matrices(MolhoApp *app, PetscBool matrix_free, 
     PetscCall(MatSetPreallocationCOO(*J, d->coo_size, coo_i.data(), coo_j.data()));
   }
   PetscCall(MatSetOption(*J, MAT_SYMMETRIC, PETSC_TRUE));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
 
-  if (matrix_free) {
-    Vec      X;
-    PetscInt n, N;
-    VecType  vec_type;
-    PetscCall(DMGetGlobalVector(app->da, &X));
-    PetscCall(VecGetLocalSize(X, &n));
-    PetscCall(VecGetSize(X, &N));
-    PetscCall(VecGetType(X, &vec_type));
+PetscErrorCode molho_ceed_create_shell(MolhoApp *app, Mat *A) {
+  PetscFunctionBeginUser;
+  Vec      X;
+  PetscInt n, N;
+  VecType  vec_type;
+  PetscCall(DMGetGlobalVector(app->da, &X));
+  PetscCall(VecGetLocalSize(X, &n));
+  PetscCall(VecGetSize(X, &N));
+  PetscCall(VecGetType(X, &vec_type));
+  PetscCall(DMRestoreGlobalVector(app->da, &X));
 
-    PetscCall(MatCreateShell(app->comm, n, n, N, N, app, A));
-    PetscCall(MatShellSetOperation(*A, MATOP_MULT, (void (*)(void))mult));
-    PetscCall(MatShellSetVecType(*A, vec_type));
-    PetscCall(MatSetDM(*A, app->da));
-    PetscCall(DMRestoreGlobalVector(app->da, &X));
+  PetscCall(MatCreateShell(app->comm, n, n, N, N, app, A));
+  PetscCall(MatShellSetOperation(*A, MATOP_MULT, (void (*)(void))mult));
+  PetscCall(MatShellSetVecType(*A, vec_type));
+  PetscCall(MatSetDM(*A, app->da));
+  // four unknowns per node: used by smoothers (point-block Jacobi)
+  PetscCall(MatSetBlockSize(*A, 4));
+  PetscCall(MatSetOption(*A, MAT_SYMMETRIC, PETSC_TRUE));
+  PetscCall(PetscObjectComposeFunction((PetscObject)*A, PBJACOBI_SPMV_GET_BLOCKS, get_blocks));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*!
+ * Create matrices used by the libCEED path on the finest grid. `J` is the matrix used to
+ * build the preconditioner: the assembled Jacobian, or (-mg_matrix_free) a matrix-free
+ * operator. `A` is either a matrix-free operator (if `matrix_free` is set) or another
+ * reference to `J`.
+ */
+PetscErrorCode molho_ceed_create_matrices(MolhoApp *app, PetscBool matrix_free, Mat *A, Mat *J) {
+  PetscFunctionBeginUser;
+
+  if (app->mg_matrix_free) {
+    PetscCall(molho_ceed_create_shell(app, J));
+  } else {
+    PetscCall(molho_ceed_create_assembled(app, J));
+  }
+
+  if (matrix_free and not app->mg_matrix_free) {
+    PetscCall(molho_ceed_create_shell(app, A));
   } else {
     PetscCall(PetscObjectReference((PetscObject)*J));
     *A = *J;
@@ -672,24 +756,110 @@ PetscErrorCode molho_ceed_create_matrices(MolhoApp *app, PetscBool matrix_free, 
 }
 
 /*!
+ * Diagonal blocks of the Jacobian linearized at the current state (set by
+ * molho_ceed_jacobian()), assembled by libCEED: no matrix is needed.
+ *
+ * With M the mask (zero at prescribed degrees of freedom) and s the scaling factor
+ * (MolhoApp::prescribed_scale) the operator is M J M + s (I - M), see mult(); the same is
+ * done to each block.
+ */
+PetscErrorCode molho_ceed_diagonal_blocks(MolhoApp *app, Vec *result) {
+  PetscFunctionBeginUser;
+  MolhoCeed *d    = app->ceed;
+  Ceed       ceed = d->ceed;
+
+  const PetscInt bs = 4, bs2 = bs * bs;
+
+  if (d->da_b == nullptr) {
+    VecType type;
+    PetscCall(DMGetVecType(app->da, &type));
+    PetscCall(DMDACreateCompatibleDMDA(app->da, bs2, &d->da_b));
+    PetscCall(DMSetVecType(d->da_b, type));
+    PetscCall(DMSetUp(d->da_b));
+    PetscCall(DMCreateLocalVector(d->da_b, &d->B_local));
+    PetscCall(DMCreateGlobalVector(d->da_b, &d->B));
+    PetscCall(VecDuplicate(d->B, &d->B_mask));
+    PetscCall(VecDuplicate(d->B, &d->B_ones));
+    PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)bs2 * d->n_nodes, &d->blocks));
+
+    // prescribed degrees of freedom
+    const PetscScalar *mask;
+    PetscScalar       *b_mask, *b_ones;
+    PetscInt           n;
+    PetscCall(VecGetLocalSize(app->mask, &n));
+    PetscCall(VecGetArrayRead(app->mask, &mask));
+    PetscCall(VecGetArrayWrite(d->B_mask, &b_mask));
+    PetscCall(VecGetArrayWrite(d->B_ones, &b_ones));
+    for (PetscInt node = 0; node < n / bs; ++node) {
+      for (PetscInt i = 0; i < bs; ++i) {
+        for (PetscInt j = 0; j < bs; ++j) {
+          const PetscScalar m_i = mask[node * bs + i], m_j = mask[node * bs + j];
+          b_mask[node * bs2 + i * bs + j] = m_i * m_j;
+          b_ones[node * bs2 + i * bs + j] = (i == j) ? app->prescribed_scale * (1.0 - m_i) : 0.0;
+        }
+      }
+    }
+    PetscCall(VecRestoreArrayRead(app->mask, &mask));
+    PetscCall(VecRestoreArrayWrite(d->B_mask, &b_mask));
+    PetscCall(VecRestoreArrayWrite(d->B_ones, &b_ones));
+  }
+
+  if (d->op_jacobian != nullptr) {
+    // see the comment about leftover data in molho_ceed_jacobian()
+    if (d->jacobian_applied) {
+      PetscCall(VecZeroEntries(d->X_local));
+      PetscCall(apply(d, d->op_jacobian, d->X_local, d->Y_local));
+      d->jacobian_applied = false;
+    }
+
+    // libCEED writes to the array of the local vector (on a GPU if the vector is there)
+    PetscMemType mem_type;
+    PetscScalar *b;
+    PetscCall(VecGetArrayWriteAndMemType(d->B_local, &b, &mem_type));
+    PetscCallCeed(ceed, CeedVectorSetArray(d->blocks, ceed_mem_type(mem_type), CEED_USE_POINTER, b));
+    PetscCallCeed(ceed, CeedOperatorLinearAssemblePointBlockDiagonal(d->op_jacobian, d->blocks,
+                                                                     CEED_REQUEST_IMMEDIATE));
+    PetscCallCeed(ceed, CeedVectorTakeArray(d->blocks, ceed_mem_type(mem_type), NULL));
+    PetscCall(VecRestoreArrayWriteAndMemType(d->B_local, &b));
+  } else {
+    PetscCall(VecZeroEntries(d->B_local));
+  }
+
+  // add contributions of elements owned by other ranks
+  PetscCall(VecZeroEntries(d->B));
+  PetscCall(DMLocalToGlobal(d->da_b, d->B_local, ADD_VALUES, d->B));
+
+  PetscCall(VecPointwiseMult(d->B, d->B, d->B_mask));
+  PetscCall(VecAXPY(d->B, 1.0, d->B_ones));
+
+  *result = d->B;
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*!
  * Linearize the residual at `X`: updates the state used by the matrix-free operator and
- * assembles `J`. See assemble_jacobian() in ceed/mat.cc for the reasons behind the two
- * workarounds used here.
+ * assembles `J` (unless it is a matrix-free operator). See assemble_jacobian() in
+ * ceed/mat.cc for the reasons behind the two workarounds used here.
+ *
+ * `ctx` is the context of the finest grid or of a coarse level; `snes` (if not null)
+ * refers to the grid the Jacobian is needed on: PETSc calls this for coarse grids of
+ * geometric multigrid, with the solution restricted to that grid (see levels.cc).
  */
 PetscErrorCode molho_ceed_jacobian(SNES snes, Vec X, Mat A, Mat J, void *ctx) {
   PetscFunctionBeginUser;
 
-  MolhoApp  *app  = (MolhoApp *)ctx;
-  MolhoCeed *d    = app->ceed;
-  Ceed       ceed = d->ceed;
+  MolhoApp *app = (MolhoApp *)ctx;
 
   if (snes != NULL) {
     DM da;
     PetscCall(SNESGetDM(snes, &da));
-    PetscCheck(da == app->da, app->comm, PETSC_ERR_SUP,
-               "MOLHO operators are available on the finest grid only: use Galerkin coarse operators "
-               "(-molho_pc_mg_galerkin both)");
+    if (da != app->da) {
+      PetscCall(molho_level(app->fine != nullptr ? app->fine : app, da, &app));
+    }
   }
+
+  MolhoCeed *d    = app->ceed;
+  Ceed       ceed = d->ceed;
 
   // copy the current state (with prescribed values) to the vector used as a passive
   // input of the Jacobian operator
@@ -700,6 +870,26 @@ PetscErrorCode molho_ceed_jacobian(SNES snes, Vec X, Mat A, Mat J, void *ctx) {
     PetscCall(VecGetArrayReadAndMemType(d->X_local, &x, &mem_type));
     PetscCallCeed(ceed, CeedVectorSetArray(d->state, ceed_mem_type(mem_type), CEED_COPY_VALUES, (CeedScalar *)x));
     PetscCall(VecRestoreArrayReadAndMemType(d->X_local, &x));
+  }
+
+  if (d->op_jacobian != nullptr) {
+    double newton = app->use_picard ? 0.0 : 1.0;
+    PetscCallCeed(ceed, CeedOperatorSetContextDouble(d->op_jacobian, d->newton_label, &newton));
+  }
+
+  // a matrix-free operator: nothing to assemble
+  {
+    PetscBool shell = PETSC_FALSE;
+    PetscCall(PetscObjectTypeCompare((PetscObject)J, MATSHELL, &shell));
+    if (shell) {
+      PetscCall(MatAssemblyBegin(J, MAT_FINAL_ASSEMBLY));
+      PetscCall(MatAssemblyEnd(J, MAT_FINAL_ASSEMBLY));
+      if (A != J) {
+        PetscCall(MatAssemblyBegin(A, MAT_FINAL_ASSEMBLY));
+        PetscCall(MatAssemblyEnd(A, MAT_FINAL_ASSEMBLY));
+      }
+      PetscFunctionReturn(PETSC_SUCCESS);
+    }
   }
 
   // assemble on the device if the matrix lives there
@@ -721,9 +911,6 @@ PetscErrorCode molho_ceed_jacobian(SNES snes, Vec X, Mat A, Mat J, void *ctx) {
       PetscCall(apply(d, d->op_jacobian, d->X_local, d->Y_local));
       d->jacobian_applied = false;
     }
-
-    double newton = app->use_picard ? 0.0 : 1.0;
-    PetscCallCeed(ceed, CeedOperatorSetContextDouble(d->op_jacobian, d->newton_label, &newton));
 
     PetscCallCeed(ceed, CeedOperatorLinearAssemble(d->op_jacobian, d->coo_values));
     // the diagonal at prescribed degrees of freedom

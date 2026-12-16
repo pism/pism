@@ -120,10 +120,27 @@ static PetscErrorCode replace_interpolation(DM da) {
  * Called by PETSc's multigrid machinery when it creates a `coarse` grid: PCMG asks the
  * coarse grid for the interpolation, and a new grid does not inherit the replacement.
  */
-static PetscErrorCode molho_coarsening_hook(DM /*fine*/, DM coarse, void *ctx) {
+static PetscErrorCode molho_coarsening_hook(DM fine, DM coarse, void *ctx) {
   PetscFunctionBeginUser;
   PetscCall(replace_interpolation(coarse));
+  PetscCall(molho_setup_coarse_dm((MolhoApp *)ctx, fine, coarse));
   PetscCall(DMCoarsenHookAdd(coarse, molho_coarsening_hook, NULL, ctx));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Create vectors for input fields and prescribed degrees of freedom on the grid `app->da`. */
+PetscErrorCode molho_create_fields(MolhoApp *app) {
+  PetscFunctionBeginUser;
+  // input fields: the same grid and domain decomposition
+  PetscCall(DMDACreateCompatibleDMDA(app->da, sizeof(MolhoParameters) / sizeof(PetscScalar), &app->da_p));
+  PetscCall(DMSetUp(app->da_p));
+  PetscCall(DMCreateLocalVector(app->da_p, &app->P_local));
+
+  PetscCall(DMCreateGlobalVector(app->da, &app->mask));
+  PetscCall(VecDuplicate(app->mask, &app->not_mask));
+  PetscCall(VecDuplicate(app->mask, &app->bc));
+  PetscCall(DMCreateLocalVector(app->da, &app->mask_local));
+  PetscCall(VecDuplicate(app->mask_local, &app->bc_local));
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -148,18 +165,9 @@ PetscErrorCode molho_setup_grid(MolhoApp *app, const char *prefix) {
 
   // geometric multigrid: interpolation matrices with the right block size
   PetscCall(replace_interpolation(app->da));
-  PetscCall(DMCoarsenHookAdd(app->da, molho_coarsening_hook, NULL, NULL));
+  PetscCall(DMCoarsenHookAdd(app->da, molho_coarsening_hook, NULL, app));
 
-  // input fields: the same grid and domain decomposition
-  PetscCall(DMDACreateCompatibleDMDA(app->da, sizeof(MolhoParameters) / sizeof(PetscScalar), &app->da_p));
-  PetscCall(DMSetUp(app->da_p));
-  PetscCall(DMCreateLocalVector(app->da_p, &app->P_local));
-
-  PetscCall(DMCreateGlobalVector(app->da, &app->mask));
-  PetscCall(VecDuplicate(app->mask, &app->not_mask));
-  PetscCall(VecDuplicate(app->mask, &app->bc));
-  PetscCall(DMCreateLocalVector(app->da, &app->mask_local));
-  PetscCall(VecDuplicate(app->mask_local, &app->bc_local));
+  PetscCall(molho_create_fields(app));
 
   PetscCall(PetscPrintf(app->comm, "MOLHO grid: %d x %d nodes, %d unknowns\n", (int)c.Mx, (int)c.My,
                         (int)(c.Mx * c.My * dof)));
@@ -216,7 +224,21 @@ PetscErrorCode molho_init_parameters(MolhoApp *app) {
              "ice margins are not implemented",
              (double)c.H_min, (double)global_H_min);
 
-  // prescribed degrees of freedom
+  // The size of a diagonal entry of the Jacobian: (viscosity) * (thickness) / (scaling),
+  // using the viscosity at a typical strain rate (1e-10 1/s, about 0.003 1/year).
+  {
+    CeedScalar eta = 0.0, deta = 0.0;
+    blatter_viscosity(&app->physics.physics, global_maxima[1], 1e-20, &eta, &deta);
+    app->prescribed_scale = eta * global_maxima[0] / app->physics.physics.scaling;
+  }
+
+  PetscCall(molho_init_masks(app));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*! Set the vectors describing prescribed degrees of freedom. */
+PetscErrorCode molho_init_masks(MolhoApp *app) {
+  PetscFunctionBeginUser;
   PetscCall(VecSet(app->mask, 1.0));
   PetscCall(VecSet(app->bc, 0.0));
   if (app->ssa) {
@@ -225,14 +247,6 @@ PetscErrorCode molho_init_parameters(MolhoApp *app) {
   }
   PetscCall(VecSet(app->not_mask, 1.0));
   PetscCall(VecAXPY(app->not_mask, -1.0, app->mask));
-
-  // The size of a diagonal entry of the Jacobian: (viscosity) * (thickness) / (scaling),
-  // using the viscosity at a typical strain rate (1e-10 1/s, about 0.003 1/year).
-  {
-    CeedScalar eta = 0.0, deta = 0.0;
-    blatter_viscosity(&app->physics.physics, global_maxima[1], 1e-20, &eta, &deta);
-    app->prescribed_scale = eta * global_maxima[0] / app->physics.physics.scaling;
-  }
 
   PetscCall(DMGlobalToLocal(app->da, app->mask, INSERT_VALUES, app->mask_local));
   PetscCall(DMGlobalToLocal(app->da, app->bc, INSERT_VALUES, app->bc_local));

@@ -25,6 +25,7 @@
 #ifndef MOLHO_MINIAPP_HH
 #define MOLHO_MINIAPP_HH
 
+#include <map>
 #include <memory>
 #include <string>
 
@@ -123,14 +124,52 @@ struct MolhoApp {
 
   //! libCEED objects (null if the native assembly is used)
   MolhoCeed *ceed = nullptr;
+  //! true if libCEED is used to assemble or apply Jacobians (false: used by -verify only)
+  bool ceed_assembly = false;
+
+  /*! @name Multigrid levels (levels.cc)
+   *
+   * Geometric multigrid without Galerkin coarse operators (-molho_pc_mg_galerkin none)
+   * asks for the Jacobian on coarse grids. Each coarse grid gets its own context with
+   * `da`, inputs (`P_local`: restricted from the next finer grid), masks and libCEED
+   * operators, so the code computing Jacobians is the same on all levels. Residuals are
+   * computed on the finest grid only.
+   */
+  ///@{
+  //! the context of the finest grid (null if this is the finest grid)
+  MolhoApp *fine = nullptr;
+  //! the number of times the grid was coarsened (0: the finest)
+  PetscInt level = 0;
+  //! coarse levels (the finest grid owns all of them)
+  std::map<PetscInt, MolhoApp *> coarse;
+  //! the grid each coarse grid was created from (recorded by the coarsening hook; plain
+  //! pointers: used only when a level is created, right after its grid)
+  std::map<DM, DM> finer;
+  //! Apply Jacobians matrix-free on all levels except for the coarsest (-mg_matrix_free)
+  bool mg_matrix_free = false;
+  //! Restrict inputs to coarse grids by injection instead of averaging (-coarse_inputs)
+  bool inject_inputs = false;
+  ///@}
 };
 
 MolhoContext molho_physics(const Config &config);
 
 /* grid.cc */
 PetscErrorCode molho_setup_grid(MolhoApp *app, const char *prefix);
+PetscErrorCode molho_create_fields(MolhoApp *app);
 PetscErrorCode molho_init_parameters(MolhoApp *app);
+PetscErrorCode molho_init_masks(MolhoApp *app);
 PetscErrorCode molho_destroy_grid(MolhoApp *app);
+
+/* levels.cc: multigrid levels */
+/*! Get the context for the grid `da` (`app` itself for the finest grid), creating it if
+ *  necessary. `app` is the context of the finest grid. */
+PetscErrorCode molho_level(MolhoApp *app, DM da, MolhoApp **result);
+/*! Prepare a grid created by coarsening (called by a DM "coarsen hook"). */
+PetscErrorCode molho_setup_coarse_dm(MolhoApp *app, DM fine, DM coarse);
+PetscErrorCode molho_destroy_levels(MolhoApp *app);
+/*! The matrix a DMDA creates for `da`, even where DMCreateMatrix() was replaced. */
+PetscErrorCode molho_da_create_matrix(DM da, Mat *J);
 
 /* native.cc: element loops */
 PetscErrorCode molho_native_function(DMDALocalInfo *info, const MolhoField **x, MolhoField **f, MolhoApp *app);
@@ -143,5 +182,14 @@ PetscErrorCode molho_ceed_report(MolhoApp *app);
 PetscErrorCode molho_ceed_function(SNES snes, Vec X, Vec F, void *ctx);
 PetscErrorCode molho_ceed_jacobian(SNES snes, Vec X, Mat A, Mat J, void *ctx);
 PetscErrorCode molho_ceed_create_matrices(MolhoApp *app, PetscBool matrix_free, Mat *A, Mat *J);
+/*! libCEED objects of a coarse level `app`, sharing the Ceed of the finest one. */
+PetscErrorCode molho_ceed_setup_level(MolhoApp *app);
+/*! The Jacobian of the grid of `app` as a matrix assembled by libCEED or as a matrix-free
+ *  operator. */
+PetscErrorCode molho_ceed_create_assembled(MolhoApp *app, Mat *J);
+PetscErrorCode molho_ceed_create_shell(MolhoApp *app, Mat *A);
+/*! Diagonal blocks (4 x 4, one per node, row-major) of the Jacobian linearized at the
+ *  current state, as a global vector with 16 values per node owned by `app`. */
+PetscErrorCode molho_ceed_diagonal_blocks(MolhoApp *app, Vec *result);
 
 #endif /* MOLHO_MINIAPP_HH */

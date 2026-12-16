@@ -41,6 +41,9 @@
  *   MatSetValues() call per block only when this matrix is created),
  * - block sizes up to 4 use an inverse with loop bounds known to the compiler.
  * The event "PBJacobiSpMVSetUp" of -log_view shows its cost.
+ *
+ * Matrices that are not assembled (matrix-free operators) can provide their diagonal
+ * blocks themselves: see PBJACOBI_SPMV_GET_BLOCKS in blatter.hh.
  */
 
 #include <algorithm>
@@ -210,41 +213,62 @@ PetscErrorCode setup(PC pc) {
              "the local size %d and the first local row %d have to be divisible by the block size %d", (int)n,
              (int)row_start, (int)bs);
 
-  // the part of the matrix that couples unknowns owned by this rank
-  Mat       local;
-  PetscBool is_aij = PETSC_FALSE;
-  PetscCall(MatGetDiagonalBlock(P, &local));
-  PetscCall(PetscObjectBaseTypeCompare((PetscObject)local, MATSEQAIJ, &is_aij));
-  PetscCheck(is_aij, comm, PETSC_ERR_SUP, "pbjacobi_spmv needs an AIJ matrix");
-
-  // Where are the entries of diagonal blocks? Look again only if this is a different
-  // matrix or if its sparsity pattern changed.
-  {
-    PetscObjectId    id;
-    PetscObjectState state;
-    PetscCall(PetscObjectGetId((PetscObject)P, &id));
-    PetscCall(MatGetNonzeroState(P, &state));
-    if (jac->positions.empty() or jac->operator_id != id or jac->nonzero_state != state or jac->n != n or
-        jac->bs != bs) {
-      PetscBool       done = PETSC_FALSE;
-      PetscInt        m    = 0;
-      const PetscInt *ia = NULL, *ja = NULL;
-      PetscCall(MatGetRowIJ(local, 0, PETSC_FALSE, PETSC_FALSE, &m, &ia, &ja, &done));
-      PetscCheck(done and m == n, comm, PETSC_ERR_PLIB,
-                 "cannot get the CSR structure of the local part of the matrix");
-      find_diagonal_blocks(n, bs, ia, ja, jac->positions);
-      PetscCall(MatRestoreRowIJ(local, 0, PETSC_FALSE, PETSC_FALSE, &m, &ia, &ja, &done));
-      jac->operator_id   = id;
-      jac->nonzero_state = state;
-      jac->n             = n;
-    }
-  }
-
-  // copy the diagonal blocks and invert them
   const PetscInt n_blocks = n / bs;
   const size_t   size     = (size_t)n * bs;
   jac->blocks.resize(size);
-  {
+
+  // the type of the matrix used to apply the preconditioner
+  MatType type;
+  PetscCall(MatGetType(P, &type));
+
+  PBJacobiGetBlocks get_blocks = NULL;
+  PetscCall(PetscObjectQueryFunction((PetscObject)P, PBJACOBI_SPMV_GET_BLOCKS, &get_blocks));
+
+  if (get_blocks != NULL) {
+    // the matrix knows its diagonal blocks (a matrix-free operator)
+    Vec                blocks;
+    PetscInt           length;
+    const PetscScalar *b;
+    PetscCall(get_blocks(P, &blocks, &type));
+    PetscCall(VecGetLocalSize(blocks, &length));
+    PetscCheck((size_t)length == size, comm, PETSC_ERR_ARG_SIZ, "expected %d values of diagonal blocks, got %d",
+               (int)size, (int)length);
+    // this copies values to the host if they are on a GPU
+    PetscCall(VecGetArrayRead(blocks, &b));
+    std::memcpy(jac->blocks.data(), b, size * sizeof(PetscScalar));
+    PetscCall(VecRestoreArrayRead(blocks, &b));
+  } else {
+    // the part of the matrix that couples unknowns owned by this rank
+    Mat       local;
+    PetscBool is_aij = PETSC_FALSE;
+    PetscCall(MatGetDiagonalBlock(P, &local));
+    PetscCall(PetscObjectBaseTypeCompare((PetscObject)local, MATSEQAIJ, &is_aij));
+    PetscCheck(is_aij, comm, PETSC_ERR_SUP, "pbjacobi_spmv needs an AIJ matrix");
+
+    // Where are the entries of diagonal blocks? Look again only if this is a different
+    // matrix or if its sparsity pattern changed.
+    {
+      PetscObjectId    id;
+      PetscObjectState state;
+      PetscCall(PetscObjectGetId((PetscObject)P, &id));
+      PetscCall(MatGetNonzeroState(P, &state));
+      if (jac->positions.empty() or jac->operator_id != id or jac->nonzero_state != state or jac->n != n or
+          jac->bs != bs) {
+        PetscBool       done = PETSC_FALSE;
+        PetscInt        m    = 0;
+        const PetscInt *ia = NULL, *ja = NULL;
+        PetscCall(MatGetRowIJ(local, 0, PETSC_FALSE, PETSC_FALSE, &m, &ia, &ja, &done));
+        PetscCheck(done and m == n, comm, PETSC_ERR_PLIB,
+                   "cannot get the CSR structure of the local part of the matrix");
+        find_diagonal_blocks(n, bs, ia, ja, jac->positions);
+        PetscCall(MatRestoreRowIJ(local, 0, PETSC_FALSE, PETSC_FALSE, &m, &ia, &ja, &done));
+        jac->operator_id   = id;
+        jac->nonzero_state = state;
+        jac->n             = n;
+      }
+    }
+
+    // copy the diagonal blocks
     PetscScalar       *blocks    = jac->blocks.data();
     const PetscInt    *positions = jac->positions.data();
     const PetscScalar *a         = NULL;
@@ -254,8 +278,10 @@ PetscErrorCode setup(PC pc) {
       blocks[k] = positions[k] >= 0 ? a[positions[k]] : 0.0;
     }
     PetscCall(MatSeqAIJRestoreArrayRead(local, &a));
+  }
 
-    const PetscInt singular = invert_all(bs, n_blocks, blocks);
+  {
+    const PetscInt singular = invert_all(bs, n_blocks, jac->blocks.data());
     PetscCheck(singular < 0, PETSC_COMM_SELF, PETSC_ERR_MAT_LU_ZRPVT, "singular diagonal block %d (block size %d)",
                (int)singular, (int)bs);
   }
@@ -269,8 +295,6 @@ PetscErrorCode setup(PC pc) {
     }
   }
   if (jac->D == NULL) {
-    MatType type;
-    PetscCall(MatGetType(P, &type));
     PetscCall(MatCreate(comm, &jac->D));
     PetscCall(MatSetSizes(jac->D, n, n, N, N));
     PetscCall(MatSetType(jac->D, type));

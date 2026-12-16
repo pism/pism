@@ -265,6 +265,13 @@ private:
 //! Register the PC type "pbjacobi_spmv": point-block Jacobi applied as a matrix-vector
 //! product (PCPBJACOBI of PETSc 3.26.2 fails with MATMPIAIJCUSPARSE on several ranks).
 PetscErrorCode register_pbjacobi_spmv();
+/*! The name of the function a matrix can provide (PetscObjectComposeFunction()) to give
+ *  the preconditioner "pbjacobi_spmv" its diagonal blocks, for matrices that are not
+ *  assembled: see PBJacobiGetBlocks. */
+#define PBJACOBI_SPMV_GET_BLOCKS "PBJacobiSpMVGetBlocks_C"
+/*! `blocks`: a vector with bs * bs values per block (row-major), owned by the matrix;
+ *  `type`: the type of the matrix used to apply the preconditioner. */
+typedef PetscErrorCode (*PBJacobiGetBlocks)(Mat A, Vec *blocks, MatType *type);
 
 /* block_sizes.cc */
 //! KSP "pre-solve" callback: give coarse-level operators of PCMG the block size of the

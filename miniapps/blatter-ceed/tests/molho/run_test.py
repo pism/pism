@@ -5,6 +5,7 @@
   run_test.py [common options] rate OPTIONS_FILE [-- solver options]
   run_test.py [common options] smoothers OPTIONS_FILE [-- solver options]
   run_test.py [common options] block_sizes OPTIONS_FILE [-- solver options]
+  run_test.py [common options] matrix_free OPTIONS_FILE [-- solver options]
 
 pair:  run a case with "-assembly native" and "-assembly ceed" using the same solver
        options. Solutions have to agree and iteration counts have to be the same.
@@ -22,6 +23,12 @@ block_sizes: geometric multigrid with an interpolation that lost its block size 
        coarse operators with it. With the work-around (-fix_level_block_sizes, on by
        default) the solver has to behave as if nothing happened; without it, it has to
        need more iterations (or this test cannot see the problem).
+
+matrix_free: geometric multigrid with operators of coarse levels computed on coarse grids
+       (-molho_pc_mg_galerkin none), three ways: assembled matrices (native), assembled
+       matrices (libCEED), and matrix-free except on the coarsest level (libCEED,
+       -mg_matrix_free). The three are the same preconditioner up to round-off, so
+       solutions have to agree and iteration counts have to be the same.
 
 Needs NumPy only.
 """
@@ -158,6 +165,28 @@ def block_sizes(args, options):
     return ok
 
 
+def matrix_free(args, options):
+    runs = [("native, assembled", run(args, ["-assembly", "native", "-molho_pc_mg_galerkin", "none"] + options)),
+            ("libCEED, assembled", run(args, ["-assembly", "ceed", "-molho_pc_mg_galerkin", "none"] + options)),
+            ("libCEED, matrix-free", run(args, ["-assembly", "ceed", "-mg_matrix_free"] + options))]
+
+    ok = True
+    for name, r in runs:
+        ok &= check(r.reason.startswith("CONVERGED"), "{}: {}".format(name, r.reason))
+
+    reference_name, reference = runs[0]
+    for name, r in runs[1:]:
+        ok &= check(reference.snes == r.snes,
+                    "SNES iterations: {} {}, {} {}".format(reference_name, reference.snes, name, r.snes))
+        ok &= check(abs(reference.ksp - r.ksp) <= args.ksp_slack,
+                    "KSP iterations: {} {}, {} {} (allowed difference: {})".format(
+                        reference_name, reference.ksp, name, r.ksp, args.ksp_slack))
+        d = np.abs(r.solution - reference.solution).max() / np.abs(reference.solution).max()
+        ok &= check(d <= args.tolerance,
+                    "max |{} - {}| / max = {:.3e} (tolerance {:.1e})".format(name, reference_name, d, args.tolerance))
+    return ok
+
+
 def rate(args, options):
     grid = read_options(args.options_file)
     Mx, My, dx, dy = int(grid["-Mx"]), int(grid["-My"]), float(grid["-dx"]), float(grid["-dy"])
@@ -203,9 +232,11 @@ if __name__ == "__main__":
     parser.add_argument("--tolerance", type=float, default=1e-9, help="tolerance for solutions (pair)")
     parser.add_argument("--ksp-slack", type=int, default=0, help="allowed difference of KSP iteration counts (pair, smoothers, block_sizes)")
     parser.add_argument("--min-rate", type=float, default=1.9, help="required convergence rate (rate)")
-    parser.add_argument("command", choices=["pair", "rate", "smoothers", "block_sizes"])
+    parser.add_argument("command", choices=["pair", "rate", "smoothers", "block_sizes", "matrix_free"])
     parser.add_argument("options_file")
     args = parser.parse_args(argv)
 
-    success = {"pair": pair, "rate": rate, "smoothers": smoothers, "block_sizes": block_sizes}[args.command](args, options)
+    commands = {"pair": pair, "rate": rate, "smoothers": smoothers, "block_sizes": block_sizes,
+                "matrix_free": matrix_free}
+    success = commands[args.command](args, options)
     sys.exit(0 if success else 1)
