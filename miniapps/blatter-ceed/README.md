@@ -305,6 +305,7 @@ python scripts/molho-vs-blatter.py build --np 4
 | `-coarse_inputs` | how coarse grids get ice thickness, hardness and yield stress from the next finer grid: `average` (default) or `injection` |
 | `-verify_levels n` | with `-verify`: check Jacobians and diagonal blocks on `n - 1` coarser grids, too |
 | `-beta_max` | ISMIP-HOM: upper limit of basal resistance, Pa a/m (default: `1e8`; see below) |
+| `-solves n` | solve `n` times, each time from a zero initial guess, and print the time of each solve; `-log_view` lists solves after the first as separate stages (timing without one-time costs such as sparsity patterns, multigrid levels and the compilation of GPU kernels) |
 | `-max_error` | fail if the error relative to the exact solution (maximum norm) exceeds this |
 | `-o file` | save the solution (PETSc binary, natural ordering, shape `(My, Mx, 4)`: `u`, `v`, `u_d`, `v_d`) |
 | `-molho_...` | solver options. Default preconditioner: algebraic multigrid (GAMG) with point-block Jacobi smoothing (`-molho_mg_levels_pc_type pbjacobi_spmv`, implemented in `src/pbjacobi.cc`) |

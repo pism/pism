@@ -46,6 +46,9 @@ static const char help[] =
     "  -verify_levels <n>  with -verify: check Jacobians on n - 1 coarser grids, too\n"
     "  -fix_level_block_sizes <b>  set block sizes of coarse-level operators of PCMG (default:\n"
     "                      true; works around a PETSc issue with GPU matrices)\n"
+    "  -solves <n>         solve n times, each time from a zero initial guess, and report the\n"
+    "                      time of each solve; -log_view lists solves after the first one as\n"
+    "                      separate stages (for timing without one-time setup costs)\n"
     "  -max_error <value>  fail if the error relative to the exact solution exceeds this\n"
     "  -o <file>           save the solution (PETSc binary Vec, natural ordering: My x Mx x 4)\n"
     "  -molho_...          solver options\n"
@@ -495,7 +498,7 @@ PetscErrorCode run(PetscBool *success) {
   PetscBool matrix_free = PETSC_FALSE, picard = PETSC_FALSE, ssa = PETSC_FALSE, verify = PETSC_FALSE,
             verify_only = PETSC_FALSE, save = PETSC_FALSE, mg_matrix_free = PETSC_FALSE, probe_blocks = PETSC_TRUE;
   PetscReal verify_tolerance = 1e-10, max_error = 0.0;
-  PetscInt  n_verify_levels = 1;
+  PetscInt  n_verify_levels = 1, n_solves = 1;
   char      coarse_inputs[64] = "average";
 
   PetscCall(register_pbjacobi_spmv());
@@ -510,6 +513,7 @@ PetscErrorCode run(PetscBool *success) {
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-mg_probe_blocks", &probe_blocks, NULL));
   PetscCall(PetscOptionsGetString(NULL, NULL, "-coarse_inputs", coarse_inputs, sizeof(coarse_inputs), NULL));
   PetscCall(PetscOptionsGetInt(NULL, NULL, "-verify_levels", &n_verify_levels, NULL));
+  PetscCall(PetscOptionsGetInt(NULL, NULL, "-solves", &n_solves, NULL));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-picard", &picard, NULL));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-ssa", &ssa, NULL));
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-verify", &verify, NULL));
@@ -627,18 +631,41 @@ PetscErrorCode run(PetscBool *success) {
     }
     PetscCall(SNESSetFromOptions(snes));
 
-    PetscCall(SNESSolve(snes, NULL, X));
+    // The first solve includes one-time costs: sparsity patterns, multigrid levels,
+    // compilation of GPU kernels. Later solves (-solves) repeat it from the same initial
+    // guess with everything in place, each in its own stage of -log_view.
+    for (PetscInt k = 0; k < PetscMax(n_solves, 1); ++k) {
+      PetscLogStage stage = 0;
+      if (k > 0) {
+        char name[32];
+        PetscCall(PetscSNPrintf(name, sizeof(name), "solve %d", (int)(k + 1)));
+        PetscCall(PetscLogStageRegister(name, &stage));
+        PetscCall(PetscLogStagePush(stage));
+        PetscCall(VecSet(X, 0.0));
+      }
 
-    SNESConvergedReason reason;
-    PetscInt            snes_it, ksp_it;
-    PetscCall(SNESGetConvergedReason(snes, &reason));
-    PetscCall(SNESGetIterationNumber(snes, &snes_it));
-    PetscCall(SNESGetLinearSolveIterations(snes, &ksp_it));
+      const double start = MPI_Wtime();
+      PetscCall(SNESSolve(snes, NULL, X));
+      const double elapsed = MPI_Wtime() - start;
 
-    PetscCall(PetscPrintf(app.comm, "MOLHO solver: %s. SNES: %d, KSP: %d\n", SNESConvergedReasons[reason],
-                          (int)snes_it, (int)ksp_it));
-    if (reason <= 0) {
-      *success = PETSC_FALSE;
+      if (k > 0) {
+        PetscCall(PetscLogStagePop());
+      }
+
+      SNESConvergedReason reason;
+      PetscInt            snes_it, ksp_it;
+      PetscCall(SNESGetConvergedReason(snes, &reason));
+      PetscCall(SNESGetIterationNumber(snes, &snes_it));
+      PetscCall(SNESGetLinearSolveIterations(snes, &ksp_it));
+
+      PetscCall(PetscPrintf(app.comm, "MOLHO solver: %s. SNES: %d, KSP: %d\n", SNESConvergedReasons[reason],
+                            (int)snes_it, (int)ksp_it));
+      if (n_solves > 1) {
+        PetscCall(PetscPrintf(app.comm, "solve %d: %.3f s\n", (int)(k + 1), elapsed));
+      }
+      if (reason <= 0) {
+        *success = PETSC_FALSE;
+      }
     }
 
     PetscCall(report_solution(&app, X, max_error, success));
