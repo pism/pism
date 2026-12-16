@@ -44,6 +44,10 @@ struct MolhoParameters {
   PetscScalar surface;   //!< elevation of the top surface of the ice
   PetscScalar tauc;      //!< basal yield stress
   PetscScalar hardness;  //!< depth-averaged ice hardness
+  //! The "spring" coefficient of the thin-ice regularization (see molho-common.h). Set by
+  //! molho_init_parameters() from the thickness and the hardness at this node; coarse
+  //! grids of multigrid get it by averaging, like the other fields.
+  PetscScalar spring;
 };
 
 /*! Problem definition: inputs, forcing, exact solution (if there is one). */
@@ -75,6 +79,16 @@ public:
     (void)x;
     (void)y;
     result[0] = result[1] = result[2] = result[3] = 0.0;
+  }
+
+  //! What exact() is (for reports).
+  std::string exact_description = "the exact solution";
+
+  //! true if the node at (x, y) is used to compute errors
+  virtual bool in_error_norm(double x, double y) const {
+    (void)x;
+    (void)y;
+    return true;
   }
 };
 
@@ -156,7 +170,9 @@ struct MolhoApp {
   ///@}
 };
 
-MolhoContext molho_physics(const Config &config);
+/*! `H_reg`: the thickness scale of the thin-ice regularization, m (zero: none);
+ *  `spring_strain_rate`: the strain rate (1/s) the viscosity of its "spring" is computed at. */
+MolhoContext molho_physics(const Config &config, double H_reg, double spring_strain_rate);
 
 /* grid.cc */
 PetscErrorCode molho_setup_grid(MolhoApp *app, const char *prefix);

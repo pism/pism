@@ -26,6 +26,8 @@
  *   5      ice thickness H
  *   6      ice hardness B
  *   7      basal yield stress tauc
+ *   8      D = 1 / (H^2 + H_reg^2)  (thin ice, see molho-common.h)
+ *   9      the spring coefficient sigma
  */
 
 #ifndef BLATTER_QFUNCTIONS_MOLHO_H
@@ -34,7 +36,7 @@
 #include "molho-common.h"
 
 #ifndef MOLHO_QDATA_SIZE
-#define MOLHO_QDATA_SIZE 8
+#define MOLHO_QDATA_SIZE 10
 #endif
 
 /* Values and gradients of the four components at the quadrature point i. */
@@ -64,7 +66,7 @@ CEED_QFUNCTION_HELPER void molho_store(CeedInt Q, const CeedScalar f[4], const C
 /* Quadrature data.
  *
  * Inputs: "dx" (gradient of nodal coordinates, 2 components), "weight", "fields" (ice
- * thickness, ice hardness, basal yield stress). Output: "qdata".
+ * thickness, ice hardness, basal yield stress, the spring coefficient). Output: "qdata".
  */
 CEED_QFUNCTION(MolhoSetup)(void *ctx, CeedInt Q, const CeedScalar *const *in, CeedScalar *const *out) {
   const MolhoContext *context         = (const MolhoContext *)ctx;
@@ -91,6 +93,9 @@ CEED_QFUNCTION(MolhoSetup)(void *ctx, CeedInt Q, const CeedScalar *const *in, Ce
     qdata[5][i] = fields[0][i];
     qdata[6][i] = fields[1][i];
     qdata[7][i] = fields[2][i];
+
+    qdata[8][i] = 1.0 / (fields[0][i] * fields[0][i] + context->H_reg2);
+    qdata[9][i] = fields[3][i];
   }
   return CEED_ERROR_SUCCESS;
 }
@@ -122,7 +127,7 @@ CEED_QFUNCTION(MolhoResidual)(void *ctx, CeedInt Q, const CeedScalar *const *in,
     CeedScalar q[4], G[4][2], f[4], F[4][2];
 
     molho_point(Q, u, du, qdata, i, q, G);
-    molho_residual(context, q, G, qdata[5][i], qdata[6][i], qdata[7][i], f, F);
+    molho_residual(context, q, G, qdata[5][i], qdata[6][i], qdata[7][i], qdata[8][i], qdata[9][i], f, F);
     molho_store(Q, f, F, qdata, i, v, dv);
   }
   return CEED_ERROR_SUCCESS;
@@ -147,7 +152,7 @@ CEED_QFUNCTION(MolhoJacobian)(void *ctx, CeedInt Q, const CeedScalar *const *in,
 
     molho_point(Q, u, gu, qdata, i, q, G);
     molho_point(Q, du, ddu, qdata, i, dq, dG);
-    molho_jacobian(context, q, G, dq, dG, qdata[5][i], qdata[6][i], qdata[7][i], df, dF);
+    molho_jacobian(context, q, G, dq, dG, qdata[5][i], qdata[6][i], qdata[7][i], qdata[8][i], qdata[9][i], df, dF);
     molho_store(Q, df, dF, qdata, i, dv, ddv);
   }
   return CEED_ERROR_SUCCESS;

@@ -56,6 +56,35 @@
  *
  * Signs and factors follow the Blatter QFunctions (blatter.h), so the viscosity, the ice
  * hardness B and the sliding laws are the ones used there.
+ *
+ * Thin ice (ice margins, ice-free areas), following GLIDE. The equations are used on the
+ * whole grid, whatever the thickness, so 1 / H^2 is replaced by
+ *
+ *   D = 1 / (H^2 + H_reg^2)
+ *
+ * in E^2, and (as the functional requires then) eta / H by eta H D in the second
+ * equation. That alone would leave U_d without any resistance where H = 0, so a "spring"
+ * is added to the functional, (1/2) 4 kappa_2 sigma |U_d|^2, with
+ *
+ *   sigma = eta_0 (H_eff - H) D,  H_eff = sqrt(H^2 + H_reg^2),
+ *
+ * where eta_0 = (B / 2) (e_0^2 + eps)^((1 - n) / (2 n)) is the viscosity at a fixed strain
+ * rate e_0: a number, not a function of the solution. The coefficient of U_d in the second
+ * equation is 4 kappa_2 (eta H D + sigma): about eta_0 / H_reg for H = 0, eta / H for
+ * H >> H_reg. With H_reg = 0 all of this is the form above.
+ *
+ * sigma is computed at nodes and interpolated (H, B and the basal yield stress are
+ * interpolated, too, but D is computed from the interpolated H). This is for multigrid
+ * with operators computed on coarse grids: there sigma is the average of sigma on the
+ * finer grid, not sigma of the average thickness. At a margin these differ by orders of
+ * magnitude: sigma is large at an ice-free node and about zero for the average of zero
+ * and a kilometer.
+ *
+ * Compared to eta / H the spring is (eta_0 / eta) H_reg^2 / (2 H^2) for thick ice, and
+ * the velocity changes by n times that. GLIDE uses the viscosity at zero strain rate, i.e.
+ * e_0 = 0 with its eps (1e-6, the square of 1e-3 1/year). PISM's eps is 1e-12 1/year^2,
+ * the viscosity at zero strain rate is 100 times larger, and that spring slows down ice
+ * 2.5 km thick by a quarter (H_reg = 25 m). Hence e_0: 1e-3 1/year by default.
  */
 
 #ifndef BLATTER_QFUNCTIONS_MOLHO_COMMON_H
@@ -68,7 +97,20 @@ typedef struct {
   BlatterContext physics; /* flow law, sliding law, scaling */
   CeedScalar     kappa1;  /* 1 / (2 n + 3) */
   CeedScalar     kappa2;  /* c S_1 / 4 */
+  CeedScalar     H_reg2;  /* thin ice: H_reg^2 */
+  CeedScalar     spring;  /* thin ice: eta_0 / B (zero if H_reg is zero) */
 } MolhoContext;
+
+/* Thin ice: D = 1 / (H^2 + H_reg^2) and the spring coefficient sigma (at a node).
+ *
+ * H_eff - H is computed as H_reg^2 / (H_eff + H): no cancellation for H >> H_reg.
+ */
+CEED_QFUNCTION_HELPER void molho_thin_ice(const MolhoContext *ctx, CeedScalar H, CeedScalar B, CeedScalar *D, CeedScalar *sigma) {
+  const CeedScalar den = H * H + ctx->H_reg2;
+
+  *D     = 1.0 / den;
+  *sigma = ctx->spring * B * ctx->H_reg2 / ((sqrt(den) + H) * den);
+}
 
 /* M(U): the membrane part of the squared effective strain rate. */
 CEED_QFUNCTION_HELPER CeedScalar molho_M(CeedScalar ux, CeedScalar uy, CeedScalar vx, CeedScalar vy) {
@@ -83,26 +125,28 @@ CEED_QFUNCTION_HELPER CeedScalar molho_dM(CeedScalar ux, CeedScalar uy, CeedScal
 
 /* Depth-averaged squared effective strain rate.
  *
- * q = (u, v, u_d, v_d), G[c][k] is the derivative of q[c] in the direction k.
+ * q = (u, v, u_d, v_d), G[c][k] is the derivative of q[c] in the direction k, D is
+ * 1 / (H^2 + H_reg^2).
  */
-CEED_QFUNCTION_HELPER CeedScalar molho_E2(const MolhoContext *ctx, const CeedScalar q[4], const CeedScalar G[4][2], CeedScalar H) {
+CEED_QFUNCTION_HELPER CeedScalar molho_E2(const MolhoContext *ctx, const CeedScalar q[4], const CeedScalar G[4][2], CeedScalar D) {
   return (molho_M(G[0][0], G[0][1], G[1][0], G[1][1]) + ctx->kappa1 * molho_M(G[2][0], G[2][1], G[3][0], G[3][1]) +
-          ctx->kappa2 * (q[2] * q[2] + q[3] * q[3]) / (H * H));
+          ctx->kappa2 * (q[2] * q[2] + q[3] * q[3]) * D);
 }
 
 /* The residual at a point: f[c] multiplies the test function of the component c, F[c][k]
  * multiplies its derivative in the direction k. The driving stress is not included (it
- * does not depend on the solution).
+ * does not depend on the solution). D and sigma: see molho_thin_ice().
  */
 CEED_QFUNCTION_HELPER void molho_residual(const MolhoContext *ctx, const CeedScalar q[4], const CeedScalar G[4][2], CeedScalar H,
-                                          CeedScalar B, CeedScalar tauc, CeedScalar f[4], CeedScalar F[4][2]) {
+                                          CeedScalar B, CeedScalar tauc, CeedScalar D, CeedScalar sigma, CeedScalar f[4],
+                                          CeedScalar F[4][2]) {
   const CeedScalar ub = q[0] - q[2], vb = q[1] - q[3];
   CeedScalar       eta, deta, beta, dbeta;
 
-  blatter_viscosity(&ctx->physics, B, molho_E2(ctx, q, G, H), &eta, &deta);
+  blatter_viscosity(&ctx->physics, B, molho_E2(ctx, q, G, D), &eta, &deta);
   blatter_sliding(&ctx->physics, tauc, ub, vb, &beta, &dbeta);
 
-  const CeedScalar eH = eta * H, k1eH = ctx->kappa1 * eta * H, shear = 4.0 * ctx->kappa2 * eta / H;
+  const CeedScalar eH = eta * H, k1eH = ctx->kappa1 * eta * H, shear = 4.0 * ctx->kappa2 * (eta * H * D + sigma);
 
   F[0][0] = eH * (4.0 * G[0][0] + 2.0 * G[1][1]);
   F[0][1] = eH * (G[0][1] + G[1][0]);
@@ -125,18 +169,19 @@ CEED_QFUNCTION_HELPER void molho_residual(const MolhoContext *ctx, const CeedSca
  */
 CEED_QFUNCTION_HELPER void molho_jacobian(const MolhoContext *ctx, const CeedScalar q[4], const CeedScalar G[4][2],
                                           const CeedScalar dq[4], const CeedScalar dG[4][2], CeedScalar H, CeedScalar B,
-                                          CeedScalar tauc, CeedScalar df[4], CeedScalar dF[4][2]) {
+                                          CeedScalar tauc, CeedScalar D, CeedScalar sigma, CeedScalar df[4],
+                                          CeedScalar dF[4][2]) {
   const CeedScalar newton = ctx->physics.newton, k1 = ctx->kappa1, k2 = ctx->kappa2;
   const CeedScalar ub = q[0] - q[2], vb = q[1] - q[3], dub = dq[0] - dq[2], dvb = dq[1] - dq[3];
   CeedScalar       eta, deta, beta, dbeta;
 
-  blatter_viscosity(&ctx->physics, B, molho_E2(ctx, q, G, H), &eta, &deta);
+  blatter_viscosity(&ctx->physics, B, molho_E2(ctx, q, G, D), &eta, &deta);
   blatter_sliding(&ctx->physics, tauc, ub, vb, &beta, &dbeta);
 
   /* variations of E^2 and of the viscosity */
   const CeedScalar dE2 = (molho_dM(G[0][0], G[0][1], G[1][0], G[1][1], dG[0][0], dG[0][1], dG[1][0], dG[1][1]) +
                           k1 * molho_dM(G[2][0], G[2][1], G[3][0], G[3][1], dG[2][0], dG[2][1], dG[3][0], dG[3][1]) +
-                          2.0 * k2 * (q[2] * dq[2] + q[3] * dq[3]) / (H * H));
+                          2.0 * k2 * (q[2] * dq[2] + q[3] * dq[3]) * D);
   const CeedScalar d_eta = newton * deta * dE2;
 
   for (CeedInt m = 0; m < 2; m++) {
@@ -154,10 +199,12 @@ CEED_QFUNCTION_HELPER void molho_jacobian(const MolhoContext *ctx, const CeedSca
   const CeedScalar u_du = ub * dub + vb * dvb;
   const CeedScalar dtx = beta * dub + newton * dbeta * u_du * ub, dty = beta * dvb + newton * dbeta * u_du * vb;
 
+  const CeedScalar shear = 4.0 * k2 * (eta * H * D + sigma), d_shear = 4.0 * k2 * d_eta * H * D;
+
   df[0] = dtx;
   df[1] = dty;
-  df[2] = (4.0 * k2 / H) * (eta * dq[2] + d_eta * q[2]) - dtx;
-  df[3] = (4.0 * k2 / H) * (eta * dq[3] + d_eta * q[3]) - dty;
+  df[2] = shear * dq[2] + d_shear * q[2] - dtx;
+  df[3] = shear * dq[3] + d_shear * q[3] - dty;
 }
 
 #endif /* BLATTER_QFUNCTIONS_MOLHO_COMMON_H */

@@ -1074,11 +1074,13 @@ and Blatter code; `D(U)` is the SSA membrane operator, `eta` is one viscosity pe
 - A 2D `DMDA` with 4 unknowns per node (`u`, `v`, `u_d`, `v_d`), Q1 quadrilaterals, 2x2
   Gaussian quadrature (as in SSAFEM). `blatter_viscosity()` and `blatter_sliding()`
   (`qfunctions/common.h`) are shared with the Blatter solver.
-- Fluxes and their linearization are written once (`molho_residual()`, `molho_jacobian()`
-  in `qfunctions/molho-common.h`) and used by both paths: the native element loops
-  (`native.cc`) and QFunctions (`molho.h`). So a comparison of the two paths checks
-  everything *except* these formulas; they are checked by finite differences of the
+- Fluxes and their linearization are written twice: `molho_residual()` and
+  `molho_jacobian()` in `qfunctions/molho-common.h` for the QFunctions (`molho.h`), and
+  term by term in the native element loops (`native.cc`), which share only the
+  viscosity, the sliding laws and `M(U)` with them. So a comparison of the two paths
+  checks these formulas, too; they are also checked by finite differences of the
   residual, by the symmetry of the Jacobian and by the two exact solutions below.
+  (An earlier version of this item said the formulas were shared. They are not.)
 - libCEED: one restriction, one operator. The residual QFunction has two active inputs
   and two active outputs on the same field (`CEED_EVAL_INTERP` for the terms multiplying
   `psi`, `CEED_EVAL_GRAD` for the ones multiplying `grad(psi)`); the Blatter port needed
@@ -1086,9 +1088,10 @@ and Blatter code; `D(U)` is the SSA membrane operator, `eta` is one viscosity pe
   CPU backends).
 - The driving stress and the source term of the manufactured solution do not depend on the
   solution: applied once into a load vector, as in the Blatter port.
-- No ice margins, no Dirichlet boundaries, periodic problems only. The mask vectors used
-  by the Blatter port for prescribed degrees of freedom are there, used by `-ssa` (which
-  pins `U_d = 0`).
+- No Dirichlet boundaries. The mask vectors used by the Blatter port for prescribed
+  degrees of freedom are there, used by `-ssa` (which pins `U_d = 0`). Ice margins:
+  section 7.10 (added later; everything up to there is about periodic problems without
+  margins).
 - Total: about 2700 lines (comments included) for the driver, both assembly paths and
   three test problems.
 
@@ -1353,7 +1356,8 @@ setup includes the coarse Jacobians and is not comparable.)
 ### 7.7 Not done
 
 - Grids beyond about a million unknowns on one GPU (section 7.8).
-- Ice margins, Dirichlet boundaries, real geometries.
+- Dirichlet boundaries, real geometries. Ice margins: on land only (section 7.10); no
+  floating ice, no calving fronts.
 - A comparison of `-ssa` to PISM's SSAFEM on the same problem. (The SSA mode is checked by
   the slab and by the manufactured solution.)
 
@@ -1683,6 +1687,124 @@ same time to 0.01 s. The same node, 800 x 800, 4 levels; times of the second sol
 - Not done: store the linearization at quadrature points once per Newton step
   (viscosity, sliding coefficient and their derivatives) instead of recomputing it in
   every product, to make products cheaper; share compiled kernels between levels.
+
+### 7.10 Ice margins: the whole grid and a thin-ice regularization
+
+GLIDE's way, chosen over PISM's (ice-free nodes dropped, a boundary condition at the
+front) because of GPUs: the equations are solved at all nodes, ice-free ground included,
+so the set of elements never changes and libCEED operators, sparsity patterns and
+multigrid levels survive a moving margin. (For the Blatter port the changing set of
+elements is item 1 of section 5.) Options: `-H_reg` (m), `-H_reg_strain_rate` (1/year).
+
+What changes in the equations (header of `qfunctions/molho-common.h`; formulas from
+GLIDE's `stress.cu` and `viscosity.cu`):
+
+- `1 / H^2` becomes `D = 1 / (H^2 + H_reg^2)` in the effective strain rate, and
+  `eta / H` becomes `eta H D` in the equation of `U_d`: the pair the functional needs,
+  so the Jacobian stays symmetric.
+- With that alone nothing resists `U_d` where `H = 0`. A "spring" is added: the
+  coefficient of `U_d` is `4 kappa_2 (eta H D + sigma)` with
+  `sigma = eta_0 (H_eff - H) D`, `H_eff = sqrt(H^2 + H_reg^2)`, where `eta_0` is a
+  viscosity that does not depend on the solution. About `eta_0 / H_reg` on bare ground.
+- Nothing else: the driving stress `rho g H grad(s)` needs no boundary condition at a
+  margin on land (integrated over the margin it is the pressure of the cliff,
+  `rho g H^2 / 2`), membrane stresses vanish with `H`, and on bare ground the equation of
+  `U` is `beta U_b = 0`. So the bed has to resist sliding everywhere: the yield stress
+  has to be positive at ice-free nodes (checked).
+
+The test problem (`-problem dome`, `tests/molho/dome.opts`): a dome on a flat bed in the
+middle of a square domain that is not periodic, `s = H_0 (1 - (r / R)^p)^q`, zero for
+`r > R`. Default: the steady state of the isothermal SIA (`p = 4/3`, `q = 3/8`), whose
+margin is a cliff one grid cell wide (about 800 m of ice next to none on a 5 km grid).
+`H_0` = 3000 m, `R` = 240 km, a uniform basal resistance of 1e4 Pa a/m, a third of the
+nodes ice-free. There is no exact solution; MOLHO has to approach the SIA with sliding
+where membrane stresses are small, and the two are compared where `0.25 R < r < 0.75 R`.
+
+Checks (Mac, CPU):
+
+- Operators: libCEED versus native, Jacobians versus finite differences, symmetry,
+  matrix-free versus assembled, three multigrid levels, diagonal blocks and smoothers; on
+  1 to 4 ranks, with `-ssa`, with injected inputs, on a 40 x 37 grid split into three
+  parts: all within the tolerances used for periodic problems (1.7e-15 for Jacobians).
+  The code for grids that are not periodic was there and had never run.
+- The manufactured solution with `-H_reg 1000` (ice 800 to 1200 m thick, so the new terms
+  are as large as the ones they replace; the source term is computed with them,
+  independently of the solver's code): errors decrease at the rates 2.00 and 2.01.
+- The dome versus the SIA, relative difference in the maximum norm over
+  `0.25 R < r < 0.75 R`, `H_reg` = 25 m: 0.46% (65 x 65 nodes), 0.69% (129), 0.75% (257),
+  0.77% (1025); basal velocities agree to 0.3%. The difference is the spring (below), not
+  the margin: 0.08% with `H_reg` = 10 m.
+- Solver: Newton converges in 8 iterations on all grids tried (65 to 1025 nodes per
+  side), also with `-ssa` (7), a frozen bed, a plastic bed that holds (yield stress
+  1 MPa), `q = 0.25` and the regularized Coulomb law (12). Picard: 37. No leaks.
+- 25 tests (`molho.*dome*`, `molho.*thin_ice*`); all 598 tests pass.
+
+Two things needed care.
+
+**The spring is 100 times too stiff with PISM's viscosity regularization.** GLIDE uses the
+viscosity at zero strain rate for `eta_0`. Its regularization is 1e-6 (a strain rate of
+1e-3 1/year; it works in years, although the attribute of the field says `s^{-2}`: my
+reading of its examples); PISM's is 1e-12 1/year^2, and with `n = 3` that makes `eta_0`
+100 times larger. Relative to `eta / H` the spring is `(eta_0 / eta) H_reg^2 / (2 H^2)`
+for thick ice: it decays slowly, and the velocity changes by `n` times that. With PISM's
+regularization and `H_reg` = 25 m the dome was 43% slower than the SIA in the region
+above: 23% slower where the ice is 2.5 km thick, 55% where it is 1.7 km. So the strain
+rate that defines `eta_0` is a parameter of its own here (`-H_reg_strain_rate`, 1e-3
+1/year by default: GLIDE's behaviour).
+
+| difference from the SIA, 129 x 129 nodes | |
+|---|---|
+| `H_reg` = 5, 10, 25, 50, 100 m | 0.19%, 0.08%, 0.69%, 3.3%, 12% |
+| `H_reg` = 25 m, `eta_0` at 0 (PISM's regularization), 1e-3, 1e-2, 1e-1 1/year | 43%, 0.69%, 0.05%, 0.21% |
+
+With the defaults the ice is 0.5% slower where it is 2.2 km thick and 2.6% slower where
+it is 1.3 km thick (20 km from the margin). Thinner ice than that was not looked at: on a real glacier a few hundred meters thick the same formula gives more, and
+`H_reg` or the strain rate has to be chosen with that in mind.
+
+**Coarse grids must not recompute the spring from the averaged thickness.** Multigrid
+with operators computed on coarse grids (`-molho_pc_mg_galerkin none`, which
+`-mg_matrix_free` needs) averages inputs onto coarse grids. At the cliff the average of
+zero and 800 m is 400 m, the spring of 400 m of ice is next to nothing, and the spring of
+the ice-free node (by my estimate three to four orders of magnitude above the other
+entries of the matrix on a 5 km grid) is lost.
+The solver needed three times the iterations of Galerkin coarse operators (119 instead
+of 40 KSP iterations at 129 x 129; a dome whose thickness goes to zero linearly, or one
+without a margin: no difference). Fix: `sigma` is a nodal input field, computed from
+the thickness on the finest grid and *averaged* onto coarse grids like the thickness,
+and interpolated to quadrature points on all levels. (`D` is still computed from the
+interpolated thickness.) KSP iterations, 4 ranks, tolerances 1e-6 / 1e-5:
+
+| | 129 x 129, 3 levels | 257 x 257, 3 levels | 513 x 513, 4 levels | 1025 x 1025, 4 levels |
+|---|---|---|---|---|
+| Galerkin | 40 | 39 | 34 | 52 |
+| coarse grids, assembled | 40 | 39 | 37 | 52 |
+| matrix-free | 40 | 39 | 37 | 52 |
+| GAMG | 41 | 46 | | |
+
+(513 and 1025: 6 ranks.) A test compares the iteration counts to Galerkin's
+(`run_test.py matrix_free --galerkin-ksp-slack`).
+
+Times on the laptop are as in section 7.9 (1025 x 1025, 6 cores: Galerkin 21.1 s,
+coarse grids 20.1 s, matrix-free 56.3 s). Not run on a GPU yet; the QFunctions changed
+(two more values per quadrature point, one more nodal field).
+
+Limits:
+
+- Land only. Floating ice and calving fronts need the water pressure and a drag for
+  ice-free ocean; GLIDE has formulas for both (a flotation-excess variable, a "water
+  drag"), PISM has its own, and neither is here.
+- A plastic bed weaker than the driving stress under the whole dome (50 and 200 kPa were
+  tried) has no solution the solver finds: Newton diverges with a direct solver, too,
+  with speeds of 1e6 m/year and more. That is the problem, not the margin: nothing holds
+  the dome.
+- The deformational velocity at the first ice-free node is not zero (-1 m/year next to
+  1200 m/year), and the depth-averaged velocity there is about 10 m/year: the node shares
+  elements with icy nodes.
+- At the edge of a domain that is not periodic the natural boundary condition applies
+  (no membrane stress). Not tested with ice at the edge, except for one run with a dome
+  larger than the domain, which converged.
+- "Rock cannot push ice" (GLIDE's clip of the driving stress next to a bed higher than
+  the ice surface) is not here: the dome's bed is flat.
 
 ## 8. Open questions
 

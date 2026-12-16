@@ -66,6 +66,8 @@ struct Point {
   double u, v, ud, vd, u_x, u_y, v_x, v_y, ud_x, ud_y, vd_x, vd_y;
   //! inputs
   double H, B, tauc, s_x, s_y, x, y;
+  //! thin ice: 1 / (H^2 + H_reg^2) (replaces 1 / H^2) and the "spring" coefficient
+  double D, sigma;
   //! derived: the squared effective strain rate, the viscosity and the basal resistance
   //! with their derivatives, basal velocity
   double E2, eta, deta, beta, dbeta, ub, vb;
@@ -111,6 +113,7 @@ Point evaluate(const MolhoApp &app, const Element &E, int q, PetscInt i, PetscIn
     r.H += psi * p[k].thickness;
     r.B += psi * p[k].hardness;
     r.tauc += psi * p[k].tauc;
+    r.sigma += psi * p[k].spring;
     r.s_x += psi_x * p[k].surface;
     r.s_y += psi_y * p[k].surface;
 
@@ -118,8 +121,12 @@ Point evaluate(const MolhoApp &app, const Element &E, int q, PetscInt i, PetscIn
     r.y += psi * (app.config.y_min + (j + E.j_offset[k]) * app.config.dy);
   }
 
+  // Thin ice (see molho-common.h): the resistance to U_d is 4 kappa_2 (eta H D + sigma)
+  // instead of 4 kappa_2 eta / H. (sigma is interpolated from nodes, see above.)
+  r.D = 1.0 / (r.H * r.H + ctx.H_reg2);
+
   r.E2 = (molho_M(r.u_x, r.u_y, r.v_x, r.v_y) + ctx.kappa1 * molho_M(r.ud_x, r.ud_y, r.vd_x, r.vd_y) +
-          ctx.kappa2 * (r.ud * r.ud + r.vd * r.vd) / (r.H * r.H));
+          ctx.kappa2 * (r.ud * r.ud + r.vd * r.vd) * r.D);
   blatter_viscosity(&ctx.physics, r.B, r.E2, &r.eta, &r.deta);
 
   r.ub = r.u - r.ud;
@@ -171,7 +178,7 @@ PetscErrorCode molho_native_function(DMDALocalInfo *info, const MolhoField **x, 
 
       for (int q = 0; q < Element::n_pts; ++q) {
         const Point  r = evaluate(*app, E, q, i, j, X, p);
-        const double W = E.weight / scaling, eH = r.eta * r.H, shear = 4.0 * k2 * r.eta / r.H;
+        const double W = E.weight / scaling, eH = r.eta * r.H, shear = 4.0 * k2 * (r.eta * r.H * r.D + r.sigma);
 
         double source[4] = { 0.0, 0.0, 0.0, 0.0 };
         if (app->problem->has_source) {
@@ -268,7 +275,7 @@ PetscErrorCode molho_native_jacobian(DMDALocalInfo *info, const MolhoField **x, 
 
       for (int q = 0; q < Element::n_pts; ++q) {
         const Point  r = evaluate(*app, E, q, i, j, X, p);
-        const double W = E.weight / scaling, eH = r.eta * r.H, shear = 4.0 * k2 * r.eta / r.H;
+        const double W = E.weight / scaling, eH = r.eta * r.H, shear = 4.0 * k2 * (r.eta * r.H * r.D + r.sigma);
 
         for (int l = 0; l < Element::n_chi; ++l) {
           const double phi = E.val[q][l], phi_x = E.dx[q][l], phi_y = E.dy[q][l];
@@ -287,9 +294,9 @@ PetscErrorCode molho_native_jacobian(DMDALocalInfo *info, const MolhoField **x, 
             } else {
               dE2 = k1 * ((2.0 * r.ud_x + r.vd_y) * du_x + (2.0 * r.vd_y + r.ud_x) * dv_y +
                           0.5 * (r.ud_y + r.vd_x) * (du_y + dv_x)) +
-                    2.0 * k2 * (r.ud * du + r.vd * dv) / (r.H * r.H);
+                    2.0 * k2 * (r.ud * du + r.vd * dv) * r.D;
             }
-            const double d_eta = newton * r.deta * dE2, d_eH = d_eta * r.H, d_shear = 4.0 * k2 * d_eta / r.H;
+            const double d_eta = newton * r.deta * dE2, d_eH = d_eta * r.H, d_shear = 4.0 * k2 * d_eta * r.H * r.D;
 
             // variation of the basal shear stress: the basal velocity is (u - ud, v - vd)
             const double sign = mean ? 1.0 : -1.0, u_du = sign * (r.ub * du + r.vb * dv);

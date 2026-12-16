@@ -29,7 +29,11 @@ matrix_free: geometric multigrid with operators of coarse levels computed on coa
        matrices (libCEED), and matrix-free except on the coarsest level (libCEED,
        -mg_matrix_free) with either way to get the diagonal blocks of the smoother
        (-mg_probe_blocks). These are the same preconditioner up to round-off, so solutions
-       have to agree and iteration counts have to be the same.
+       have to agree and iteration counts have to be the same. With --galerkin-ksp-slack N:
+       also run multigrid with Galerkin coarse operators (a different preconditioner) and
+       require that the others need at most N more KSP iterations. (At an ice margin
+       coarse operators computed from averaged inputs can be much worse than Galerkin
+       ones: this is what averaging the "spring" coefficient of thin ice prevents.)
 
 Needs NumPy only.
 """
@@ -187,6 +191,14 @@ def matrix_free(args, options):
         d = np.abs(r.solution - reference.solution).max() / np.abs(reference.solution).max()
         ok &= check(d <= args.tolerance,
                     "max |{} - {}| / max = {:.3e} (tolerance {:.1e})".format(name, reference_name, d, args.tolerance))
+
+    if args.galerkin_ksp_slack >= 0:
+        galerkin = run(args, ["-assembly", "native", "-molho_pc_mg_galerkin", "both"] + options)
+        ok &= check(galerkin.reason.startswith("CONVERGED"), "native, Galerkin: {}".format(galerkin.reason))
+        for name, r in runs:
+            ok &= check(r.ksp <= galerkin.ksp + args.galerkin_ksp_slack,
+                        "KSP iterations: {} {}, Galerkin {} (allowed excess: {})".format(
+                            name, r.ksp, galerkin.ksp, args.galerkin_ksp_slack))
     return ok
 
 
@@ -235,6 +247,9 @@ if __name__ == "__main__":
     parser.add_argument("--tolerance", type=float, default=1e-9, help="tolerance for solutions (pair)")
     parser.add_argument("--ksp-slack", type=int, default=0, help="allowed difference of KSP iteration counts (pair, smoothers, block_sizes)")
     parser.add_argument("--min-rate", type=float, default=1.9, help="required convergence rate (rate)")
+    parser.add_argument("--galerkin-ksp-slack", type=int, default=-1,
+                        help="matrix_free: also compare KSP iteration counts to multigrid with Galerkin coarse "
+                        "operators, allowing this many more (default: no comparison)")
     parser.add_argument("command", choices=["pair", "rate", "smoothers", "block_sizes", "matrix_free"])
     parser.add_argument("options_file")
     args = parser.parse_args(argv)

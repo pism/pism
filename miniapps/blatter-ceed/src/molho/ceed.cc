@@ -20,7 +20,8 @@
 /* MOLHO: libCEED operators.
  *
  * The same design as the Blatter port (ceed/setup.cc, ceed/mat.cc), reduced to what a 2D
- * problem without ice margins needs: one element restriction (Q1 quadrilaterals), one
+ * problem on a fixed set of elements needs (ice margins are handled by solving on the
+ * whole grid, see molho-common.h): one element restriction (Q1 quadrilaterals), one
  * residual operator and its linearization, a load vector (the driving stress or the source
  * term of a manufactured solution), and the Jacobian assembled in the COO format.
  *
@@ -43,7 +44,7 @@
 namespace {
 
 /*! Layout of the "geometry" L-vector: nodal coordinates and nodal inputs. */
-enum GeometryField { G_X = 0, G_Y, G_SURFACE, G_THICKNESS, G_HARDNESS, G_TAUC, G_SIZE };
+enum GeometryField { G_X = 0, G_Y, G_SURFACE, G_THICKNESS, G_HARDNESS, G_TAUC, G_SPRING, G_SIZE };
 
 /*! Number of quadrature points in an element: 2x2 Gauss, as in PISM's SSAFEM. */
 const CeedInt Q_element = 4;
@@ -133,6 +134,7 @@ PetscErrorCode create_geometry(MolhoApp *app, CeedVector *result) {
       node[G_THICKNESS] = P[j][i].thickness;
       node[G_HARDNESS]  = P[j][i].hardness;
       node[G_TAUC]      = P[j][i].tauc;
+      node[G_SPRING]    = P[j][i].spring;
     }
   }
   PetscCallCeed(d->ceed, CeedVectorRestoreArray(*result, &g));
@@ -160,14 +162,14 @@ PetscErrorCode setup_operators(MolhoApp *app, const std::vector<CeedInt> &elemen
   PetscCall(create_restriction(ceed, elements, 4, 4, 0, d->n_nodes, &restr_u));
   PetscCall(create_restriction(ceed, elements, 2, G_SIZE, G_X, d->n_nodes, &restr_x));
   PetscCall(create_restriction(ceed, elements, 1, G_SIZE, G_SURFACE, d->n_nodes, &restr_s));
-  PetscCall(create_restriction(ceed, elements, 3, G_SIZE, G_THICKNESS, d->n_nodes, &restr_fields));
+  PetscCall(create_restriction(ceed, elements, 4, G_SIZE, G_THICKNESS, d->n_nodes, &restr_fields));
   PetscCall(create_strided_restriction(ceed, n, MOLHO_QDATA_SIZE, &restr_qdata));
 
   // Q1 elements with the 2x2 Gaussian quadrature
   PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 2, 4, 2, 2, CEED_GAUSS, &basis_u));
   PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 2, 2, 2, 2, CEED_GAUSS, &basis_x));
   PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 2, 1, 2, 2, CEED_GAUSS, &basis_s));
-  PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 2, 3, 2, 2, CEED_GAUSS, &basis_fields));
+  PetscCallCeed(ceed, CeedBasisCreateTensorH1Lagrange(ceed, 2, 4, 2, 2, CEED_GAUSS, &basis_fields));
 
   PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)n * Q_element * MOLHO_QDATA_SIZE, &qdata));
 
@@ -178,7 +180,7 @@ PetscErrorCode setup_operators(MolhoApp *app, const std::vector<CeedInt> &elemen
     PetscCall(create_qfunction(ceed, molho_qf_setup, d->context, &qf));
     PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "dx", 2 * 2, CEED_EVAL_GRAD));
     PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "weight", 1, CEED_EVAL_WEIGHT));
-    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "fields", 3, CEED_EVAL_INTERP));
+    PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "fields", 4, CEED_EVAL_INTERP));
     PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "qdata", MOLHO_QDATA_SIZE, CEED_EVAL_NONE));
 
     PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, &op));

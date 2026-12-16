@@ -29,7 +29,7 @@
 #include "ceed/qfunctions.h"
 
 #ifndef MOLHO_QDATA_SIZE
-#define MOLHO_QDATA_SIZE 8 /* see ceed/qfunctions/molho.h */
+#define MOLHO_QDATA_SIZE 10 /* see ceed/qfunctions/molho.h */
 #endif
 #include "molho/molho.hh"
 

@@ -30,7 +30,7 @@ See [PORTING_NOTES.md](PORTING_NOTES.md) for what was learned and what a port of
 ```bash
 cmake -S . -B build
 cmake --build build -j
-ctest --test-dir build -j 6            # all 573 tests: about 2 minutes on a 12-core laptop
+ctest --test-dir build -j 6            # all 598 tests: about 2 minutes on a 12-core laptop
 ctest --test-dir build -j 6 -LE long   # skip solves of 3D problems
 ctest --test-dir build -j 6 -R molho   # the MOLHO solver only (108 tests, 15 seconds)
 ```
@@ -291,13 +291,18 @@ quadrature as in PISM's SSAFEM, flow and sliding laws shared with the Blatter so
 # compare libCEED and native residuals and Jacobians (no solve)
 ./build/molho -options_file tests/molho/manufactured.opts -verify_only
 
+# a dome with an ice margin on ice-free ground (65 x 65 nodes, 10 km), compared to the SIA
+./build/molho -options_file tests/molho/dome.opts -assembly ceed
+
 # MOLHO and the SSA versus Blatter: surface velocities, ISMIP-HOM A-D, L = 5 ... 160 km
 python scripts/molho-vs-blatter.py build --np 4
 ```
 
 | Option | Meaning |
 |---|---|
-| `-problem` | `ismip_hom_a` ... `ismip_hom_d`, `slab` (an inclined slab; exact solution), `manufactured` (a manufactured solution; periodic) |
+| `-problem` | `ismip_hom_a` ... `ismip_hom_d`, `slab` (an inclined slab; exact solution), `manufactured` (a manufactured solution; periodic), `dome` (a dome on ice-free ground: an ice margin; not periodic; needs `-H_reg`) |
+| `-H_reg` | thin-ice regularization, m (default: 0, none). With it the equations are used on the whole grid and the ice thickness can be zero: `1/H^2` becomes `1/(H^2 + H_reg^2)` and a "spring" holds the deformational velocity where ice is thinner than `H_reg`. This is how ice margins are handled (GLIDE's approach; GLIDE uses 10 to 25 m). It slows down thicker ice a little: with 25 m by 0.5% where the ice is 2 km thick |
+| `-H_reg_strain_rate` | the strain rate (1/year) at which the viscosity of that spring is computed (default: `1e-3`, GLIDE's value; `0` uses the viscosity regularization `-viscosity_eps`, which is far too stiff with PISM's default) |
 | `-assembly`, `-ceed`, `-jacobian_mf`, `-picard`, `-verify`, `-verify_only` | as for `blatter` |
 | `-ssa` | set the deformational velocity to zero: the SSA |
 | `-mg_matrix_free` | libCEED, with `-molho_pc_type mg`: no assembled Jacobian except on the coarsest level. Jacobians are applied matrix-free, smoothers get their diagonal blocks from libCEED, operators of coarse levels are computed on coarse grids. On a GPU: 7.5 times less memory and 1.25 times faster than Galerkin coarse operators once set up; on CPUs: a quarter of the memory, twice the time (section 7.9 of the notes) |
@@ -310,11 +315,16 @@ python scripts/molho-vs-blatter.py build --np 4
 | `-o file` | save the solution (PETSc binary, natural ordering, shape `(My, Mx, 4)`: `u`, `v`, `u_d`, `v_d`) |
 | `-molho_...` | solver options. Default preconditioner: algebraic multigrid (GAMG) with point-block Jacobi smoothing (`-molho_mg_levels_pc_type pbjacobi_spmv`, implemented in `src/pbjacobi.cc`) |
 | `-slab_slope`, `-slab_thickness`, `-slab_beta` | the slab: surface slope (degrees), thickness (m), basal resistance (Pa a/m) |
+| `-dome_shape`, `-dome_radius`, `-dome_thickness`, `-dome_beta` | the dome: `bueler` (default: the SIA steady state, a cliff at the margin) or `parabola` (thickness goes to zero linearly); radius (m; default: 3/8 of the domain), thickness at the center (m), basal resistance (Pa a/m), which also covers the ice-free ground |
 
 Limits:
 
-- No ice margins: all elements have to be icy (no ice-free areas, no calving fronts) and
-  there are no Dirichlet boundaries. All problems are periodic.
+- Ice margins on land only, and only with `-H_reg` (section 7.10 of the notes): the
+  equations are solved on the whole grid, ice-free ground included, so the set of
+  elements never changes and the bed has to resist sliding everywhere (a positive yield
+  stress). No floating ice, no calving fronts (no water pressure), no Dirichlet
+  boundaries. At the edge of a domain that is not periodic membrane stresses are zero, so
+  the ice should not reach it.
 - A frozen bed is approximated: the basal velocity is the difference of two unknowns, so a
   basal resistance of `1e16` Pa a/m (ISMIP-HOM A and B as set up by PISM) puts round-off
   errors of the size of the driving stress into the residual. `-beta_max` limits it; the

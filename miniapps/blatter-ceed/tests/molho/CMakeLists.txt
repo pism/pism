@@ -14,6 +14,8 @@
 #                   (assembled and matrix-free) and diagonal blocks used by smoothers
 #   molho.matrix_free.* geometric multigrid with operators computed on coarse grids:
 #                   assembled (native, libCEED) versus matrix-free (-mg_matrix_free)
+#   molho.*dome*, molho.*thin_ice*  ice margins: a dome on ice-free ground, solved on the
+#                   whole grid with the thin-ice regularization (-H_reg); see "Ice margins"
 #
 # Uses BLATTER_CEED_BACKENDS and BLATTER_TEST_OPTIONS (see ../CMakeLists.txt). On a GPU add
 # "-molho_dm_vec_type;cuda;-molho_dm_mat_type;aijcusparse" to BLATTER_TEST_OPTIONS.
@@ -189,6 +191,61 @@ foreach(backend ${other_backends})
   molho_run(matrix_free ismip-hom-c-010:${backend} 2 ismip-hom-c-010 --ksp-slack 2 --
     -ceed ${backend} ${molho_64} ${molho_mg})
 endforeach()
+
+### Ice margins: the thin-ice regularization (-H_reg) and a dome on ice-free ground
+#
+# The dome is not periodic, a third of its nodes are ice-free and its margin is a cliff
+# one grid cell wide (dome.opts: 65 x 65 nodes, so it can be coarsened twice).
+
+# operators, including a grid with an even and an odd number of nodes that is split into
+# three parts (the "colours" used to get diagonal blocks of smoothers)
+foreach(np 1 2 4)
+  molho(verify:dome:np${np} ${np} dome -verify_only -ceed ${default_backend})
+  molho(verify:dome:ssa:np${np} ${np} dome -verify_only -ceed ${default_backend} -ssa)
+endforeach()
+molho(verify:dome:uneven 3 dome -verify_only -ceed ${default_backend}
+  -Mx 40 -My 37 -dx 16410 -dy 17777)
+foreach(backend ${other_backends})
+  molho(verify:dome:${backend} 2 dome -verify_only -ceed ${backend})
+endforeach()
+
+# operators on coarse grids
+foreach(np 1 2 3)
+  molho(levels:dome:np${np} ${np} dome -verify_only -verify_levels 3 -ceed ${default_backend})
+endforeach()
+molho(levels:dome:injection 2 dome
+  -verify_only -verify_levels 3 -ceed ${default_backend} -coarse_inputs injection)
+
+# The manufactured solution with the thin-ice terms: with H_reg = 1000 m and ice 800 to
+# 1200 m thick they are as large as the terms they regularize.
+foreach(assembly native ceed)
+  molho_run(rate thin_ice:${assembly} 1 manufactured --
+    -assembly ${assembly} -ceed ${default_backend} ${molho_lu} -H_reg 1000)
+endforeach()
+
+# The dome versus the shallow ice approximation where 0.25 R < r < 0.75 R: they differ by
+# 0.5% (0.25% for the SSA, which is compared to sliding alone).
+foreach(assembly native ceed)
+  molho(dome:sia:${assembly} 2 dome
+    -assembly ${assembly} -ceed ${default_backend} -molho_snes_rtol 1e-8 -max_error 0.01)
+endforeach()
+molho(dome:sia:ssa 2 dome -molho_snes_rtol 1e-8 -max_error 0.005 -ssa)
+
+# libCEED versus native
+molho_run(pair dome:lu 1 dome -- -ceed ${default_backend} ${molho_lu})
+foreach(np 1 2)
+  molho_run(pair dome:gamg:np${np} ${np} dome --ksp-slack 2 -- -ceed ${default_backend} ${molho_gamg})
+endforeach()
+
+# Geometric multigrid with operators computed on coarse grids, assembled and matrix-free;
+# they must not need more iterations than Galerkin coarse operators do (77 to 79 here;
+# without the averaged "spring" coefficient it was three times as many on a finer grid).
+foreach(np 1 2)
+  molho_run(matrix_free dome:np${np} ${np} dome --ksp-slack 2 --galerkin-ksp-slack 10 --
+    -ceed ${default_backend} ${molho_mg} -molho_mg_coarse_pc_type gamg)
+endforeach()
+molho_run(matrix_free dome:ssa 2 dome --ksp-slack 2 --galerkin-ksp-slack 10 --
+  -ceed ${default_backend} ${molho_mg} -molho_mg_coarse_pc_type gamg -ssa)
 
 # Picard iteration (linear convergence; full steps: see ../CMakeLists.txt)
 molho_run(pair ismip-hom-c-010:picard 1 ismip-hom-c-010 --tolerance 1e-7 --

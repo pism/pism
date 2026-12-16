@@ -20,10 +20,11 @@
 static const char help[] =
     "Standalone MOLHO stress balance solver: a depth-integrated, shear-resolving model with\n"
     "two 2D velocity fields (the form used by GLIDE), discretized with Q1 elements.\n\n"
-    "Runs ISMIP-HOM experiments A-D, an inclined slab and a manufactured solution using either\n"
+    "Runs ISMIP-HOM experiments A-D, an inclined slab, a manufactured solution and a dome\n"
+    "with an ice margin (needs -H_reg) using either\n"
     "element loops (-assembly native) or libCEED operators (-assembly ceed).\n\n"
     "Options:\n"
-    "  -problem <name>     ismip_hom_{a,b,c,d}, slab, manufactured\n"
+    "  -problem <name>     ismip_hom_{a,b,c,d}, slab, manufactured, dome\n"
     "  -assembly <type>    native (default) or ceed\n"
     "  -ceed <resource>    libCEED resource, e.g. /cpu/self or /gpu/cuda (default: /cpu/self)\n"
     "  -jacobian_mf        (ceed) apply the Jacobian matrix-free; the assembled matrix is used\n"
@@ -40,6 +41,12 @@ static const char help[] =
     "                      the next finer grid: average (default) or injection\n"
     "  -picard             use the Picard linearization instead of Newton's method\n"
     "  -ssa                set the deformational velocity to zero: this is the SSA\n"
+    "  -H_reg <value>      thin-ice regularization, m (default: 0, i.e. none): with it the\n"
+    "                      equations are used on the whole grid and ice thickness can be zero\n"
+    "                      (ice margins); 1/H^2 is replaced by 1/(H^2 + H_reg^2)\n"
+    "  -H_reg_strain_rate <value>  the strain rate (1/year) used to compute the viscosity of\n"
+    "                      the \"spring\" that holds the deformational velocity where ice is\n"
+    "                      thinner than H_reg (default: 1e-3)\n"
     "  -beta_max <value>   (ISMIP-HOM) upper limit of the basal resistance, Pa a/m (default: 1e8)\n"
     "  -verify             compare native and libCEED residuals and Jacobians at a random state\n"
     "  -verify_only        stop after -verify (no solve)\n"
@@ -429,7 +436,7 @@ PetscErrorCode report_solution(MolhoApp *app, Vec X, PetscReal max_error, PetscB
       local[SURFACE]       = std::max(local[SURFACE], std::hypot(q.u + q.ud / (n + 1.0), q.v + q.vd / (n + 1.0)));
       local[BASE]          = std::max(local[BASE], std::hypot(q.u - q.ud, q.v - q.vd));
 
-      if (app->problem->has_exact) {
+      if (app->problem->has_exact and app->problem->in_error_norm(c.x_min + i * c.dx, c.y_min + j * c.dy)) {
         double e[4];
         app->problem->exact(c.x_min + i * c.dx, c.y_min + j * c.dy, e);
 
@@ -452,6 +459,7 @@ PetscErrorCode report_solution(MolhoApp *app, Vec X, PetscReal max_error, PetscB
   if (app->problem->has_exact) {
     PetscReal relative[2] = { global[ERROR_MEAN] / global[EXACT_MEAN],
                               app->ssa ? 0.0 : global[ERROR_DEFORMATIONAL] / global[EXACT_DEFORMATIONAL] };
+    PetscCall(PetscPrintf(app->comm, "compared to %s\n", app->problem->exact_description.c_str()));
     PetscCall(PetscPrintf(app->comm, "errors (max norm): depth-averaged: %1.16e m/s, deformational: %1.16e m/s\n",
                           (double)global[ERROR_MEAN], (double)global[ERROR_DEFORMATIONAL]));
     PetscCall(PetscPrintf(app->comm, "relative errors: depth-averaged: %1.3e, deformational: %1.3e\n",
@@ -497,7 +505,7 @@ PetscErrorCode run(PetscBool *success) {
        output[PETSC_MAX_PATH_LEN] = "";
   PetscBool matrix_free = PETSC_FALSE, picard = PETSC_FALSE, ssa = PETSC_FALSE, verify = PETSC_FALSE,
             verify_only = PETSC_FALSE, save = PETSC_FALSE, mg_matrix_free = PETSC_FALSE, probe_blocks = PETSC_TRUE;
-  PetscReal verify_tolerance = 1e-10, max_error = 0.0;
+  PetscReal verify_tolerance = 1e-10, max_error = 0.0, H_reg = 0.0, spring_strain_rate = 1e-3;
   PetscInt  n_verify_levels = 1, n_solves = 1;
   char      coarse_inputs[64] = "average";
 
@@ -520,6 +528,8 @@ PetscErrorCode run(PetscBool *success) {
   PetscCall(PetscOptionsGetBool(NULL, NULL, "-verify_only", &verify_only, NULL));
   PetscCall(PetscOptionsGetReal(NULL, NULL, "-verify_tolerance", &verify_tolerance, NULL));
   PetscCall(PetscOptionsGetReal(NULL, NULL, "-max_error", &max_error, NULL));
+  PetscCall(PetscOptionsGetReal(NULL, NULL, "-H_reg", &H_reg, NULL));
+  PetscCall(PetscOptionsGetReal(NULL, NULL, "-H_reg_strain_rate", &spring_strain_rate, NULL));
 
   if (verify_only) {
     verify = PETSC_TRUE;
@@ -533,7 +543,12 @@ PetscErrorCode run(PetscBool *success) {
              PETSC_ERR_ARG_WRONG, "invalid -coarse_inputs %s (expected average or injection)", coarse_inputs);
   PetscCheck(use_ceed or not mg_matrix_free, app.comm, PETSC_ERR_ARG_WRONG, "-mg_matrix_free needs -assembly ceed");
 
-  app.physics        = molho_physics(app.config);
+  PetscCheck(H_reg >= 0.0, app.comm, PETSC_ERR_ARG_OUTOFRANGE, "-H_reg cannot be negative");
+  // the "spring" uses the viscosity at this strain rate
+  PetscCheck(H_reg == 0.0 or spring_strain_rate > 0.0 or app.config.viscosity_eps > 0.0, app.comm,
+             PETSC_ERR_ARG_WRONG, "-H_reg needs a positive -H_reg_strain_rate or a positive -viscosity_eps");
+
+  app.physics        = molho_physics(app.config, H_reg, spring_strain_rate / seconds_per_year);
   app.use_picard     = (picard == PETSC_TRUE);
   app.ssa            = (ssa == PETSC_TRUE);
   app.ceed_assembly  = use_ceed;

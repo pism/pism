@@ -25,7 +25,7 @@
 
 #include "molho/molho.hh"
 
-MolhoContext molho_physics(const Config &config) {
+MolhoContext molho_physics(const Config &config, double H_reg, double spring_strain_rate) {
   MolhoContext result;
   const double n = config.glen_n;
 
@@ -38,6 +38,16 @@ MolhoContext molho_physics(const Config &config) {
 
   result.kappa1 = 1.0 / (2.0 * n + 3.0);
   result.kappa2 = c * S_1 / 4.0;
+
+  // thin ice: see molho-common.h
+  result.H_reg2 = H_reg * H_reg;
+  result.spring = 0.0;
+  if (H_reg > 0.0) {
+    // the viscosity at a fixed strain rate, divided by the ice hardness
+    CeedScalar eta = 0.0, deta = 0.0;
+    blatter_viscosity(&result.physics, 1.0, spring_strain_rate * spring_strain_rate, &eta, &deta);
+    result.spring = eta;
+  }
 
   return result;
 }
@@ -199,30 +209,55 @@ PetscErrorCode molho_init_parameters(MolhoApp *app) {
   DMDALocalInfo info;
   PetscCall(DMDAGetLocalInfo(app->da_p, &info));
 
-  PetscReal H_min = PETSC_MAX_REAL, global_H_min = 0.0;
+  // thickness, yield stress
+  PetscReal minima[2] = { PETSC_MAX_REAL, PETSC_MAX_REAL }, global_minima[2] = { 0.0, 0.0 };
   PetscReal maxima[2] = { 0.0, 0.0 }, global_maxima[2] = { 0.0, 0.0 }; // thickness, hardness
+  PetscInt  ice_free = 0, global_ice_free = 0;
   {
     MolhoParameters **P;
     PetscCall(DMDAVecGetArray(app->da_p, app->P_local, &P));
     for (PetscInt j = info.gys; j < info.gys + info.gym; j++) {
       for (PetscInt i = info.gxs; i < info.gxs + info.gxm; i++) {
         app->problem->parameters(c.x_min + i * c.dx, c.y_min + j * c.dy, P[j][i]);
-        H_min = std::min(H_min, (PetscReal)P[j][i].thickness);
+        {
+          CeedScalar D = 0.0, sigma = 0.0;
+          molho_thin_ice(&app->physics, P[j][i].thickness, P[j][i].hardness, &D, &sigma);
+          P[j][i].spring = sigma;
+        }
+        minima[0] = std::min(minima[0], (PetscReal)P[j][i].thickness);
+        minima[1] = std::min(minima[1], (PetscReal)P[j][i].tauc);
+        if (P[j][i].thickness <= 0.0 and i >= info.xs and i < info.xs + info.xm and j >= info.ys and
+            j < info.ys + info.ym) {
+          ice_free += 1;
+        }
         maxima[0] = std::max(maxima[0], (PetscReal)P[j][i].thickness);
         maxima[1] = std::max(maxima[1], (PetscReal)P[j][i].hardness);
       }
     }
     PetscCall(DMDAVecRestoreArray(app->da_p, app->P_local, &P));
   }
-  PetscCallMPI(MPI_Allreduce(&H_min, &global_H_min, 1, MPIU_REAL, MPIU_MIN, app->comm));
+  PetscCallMPI(MPI_Allreduce(minima, global_minima, 2, MPIU_REAL, MPIU_MIN, app->comm));
   PetscCallMPI(MPI_Allreduce(maxima, global_maxima, 2, MPIU_REAL, MPIU_MAX, app->comm));
+  PetscCallMPI(MPI_Allreduce(&ice_free, &global_ice_free, 1, MPIU_INT, MPI_SUM, app->comm));
 
-  // Ice margins (ice-free nodes, calving fronts) are not implemented: all elements have
-  // to be "icy".
-  PetscCheck(global_H_min > 0.0 and global_H_min >= c.H_min, app->comm, PETSC_ERR_SUP,
-             "ice thickness has to be positive and at least H_min = %g m everywhere (the minimum is %g m): "
-             "ice margins are not implemented",
-             (double)c.H_min, (double)global_H_min);
+  if (app->physics.H_reg2 > 0.0) {
+    // Thin-ice regularization: the equations are used on the whole grid. Where there is
+    // no ice the only resistance to the depth-averaged velocity is the one of the bed, so
+    // it has to be there.
+    PetscCheck(global_minima[0] >= 0.0, app->comm, PETSC_ERR_ARG_OUTOFRANGE,
+               "ice thickness cannot be negative (the minimum is %g m)", (double)global_minima[0]);
+    PetscCheck(global_ice_free == 0 or global_minima[1] > 0.0, app->comm, PETSC_ERR_ARG_OUTOFRANGE,
+               "with ice-free nodes the basal yield stress has to be positive everywhere (the minimum is %g Pa)",
+               (double)global_minima[1]);
+    PetscCall(PetscPrintf(app->comm, "thin-ice regularization: H_reg = %g m, %" PetscInt_FMT " ice-free nodes\n",
+                          (double)std::sqrt(app->physics.H_reg2), global_ice_free));
+  } else {
+    // Without it the thickness has to be positive: the equations contain 1 / H.
+    PetscCheck(global_minima[0] > 0.0 and global_minima[0] >= c.H_min, app->comm, PETSC_ERR_SUP,
+               "ice thickness has to be positive and at least H_min = %g m everywhere (the minimum is %g m): "
+               "set -H_reg to solve problems with ice margins",
+               (double)c.H_min, (double)global_minima[0]);
+  }
 
   // The size of a diagonal entry of the Jacobian: (viscosity) * (thickness) / (scaling),
   // using the viscosity at a typical strain rate (1e-10 1/s, about 0.003 1/year).
