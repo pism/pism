@@ -131,6 +131,10 @@ struct MolhoApp {
   double prescribed_scale = 1.0;
   ///@}
 
+  //! "Rock cannot push ice": the width (m) of the transition of the clip of the driving
+  //! stress, see molho_rock_clip() (-rock_clip; negative: no clip)
+  double rock_clip = 20.0;
+
   //! Use the Picard linearization instead of Newton
   bool use_picard = false;
   //! SSA: the deformational velocity is zero
@@ -173,6 +177,44 @@ struct MolhoApp {
 /*! `H_reg`: the thickness scale of the thin-ice regularization, m (zero: none);
  *  `spring_strain_rate`: the strain rate (1/s) the viscosity of its "spring" is computed at. */
 MolhoContext molho_physics(const Config &config, double H_reg, double spring_strain_rate);
+
+/*!
+ * "Rock cannot push ice": the correction of the driving stress in one element.
+ *
+ * The driving stress is rho g H grad(s), and next to rock that stands above the ice (a
+ * nunatak, a fjord wall) the surface elevation `s` of the ice-free node is the one of
+ * the rock. Its difference from the surface of the ice says nothing about the ice, but it
+ * is large, and it would push the ice away from the rock.
+ *
+ * This is GLIDE's rule (glide/cuda/stress.cu, "Driving Stress"), which is stated for the
+ * two cells next to a facet of a staggered grid, applied to the four edges of a Q1
+ * element. The gradient of a Q1 function is made of its differences along the edges:
+ *
+ *   ds/dx = ((1 - eta) (s_10 - s_00) + eta (s_11 - s_01)) / dx  (and the same for y).
+ *
+ * In the difference along the edge from the node a to the node b the surface elevations
+ * are replaced by
+ *
+ *   s_a - clip(base_a - s_b)  and  s_b - clip(base_b - s_a),  base = s - H,
+ *
+ * i.e. the part of a column's base that stands above the other column's surface does not
+ * count: only the ice standing *on* a terrace drives the ice next to it, and bare rock
+ * does not drive it at all. clip(e) is zero for e <= 0, e^2 / (2 d) for 0 < e < d and
+ * e - d / 2 beyond (`scale` is d, in m): one-sided, so it changes nothing unless a base
+ * is above a surface, and with a continuous derivative.
+ *
+ * `i_offset`, `j_offset` (0 or 1) give the positions of the four nodes. On return the
+ * effective differences are (s_b - s_a) - c[b], where b is the node of an edge with the
+ * offset 1: `cx` for the edges along x (zero at nodes with `i_offset` 0), `cy` for the
+ * ones along y. So with Q1 basis functions psi_k
+ *
+ *   ds/dx = sum_k (d psi_k / dx) (s_k - cx_k),  ds/dy = sum_k (d psi_k / dy) (s_k - cy_k).
+ *
+ * Returns false if nothing is clipped (then `cx` and `cy` are zero), always if `scale`
+ * is negative.
+ */
+bool molho_rock_clip(double scale, const double surface[4], const double thickness[4], const int i_offset[4],
+                     const int j_offset[4], double cx[4], double cy[4]);
 
 /* grid.cc */
 PetscErrorCode molho_setup_grid(MolhoApp *app, const char *prefix);

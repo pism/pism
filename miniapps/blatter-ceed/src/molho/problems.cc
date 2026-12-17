@@ -349,8 +349,21 @@ private:
  * margin, if the dome is much wider than it is thick. It is compared to the solution
  * where 0.25 R < r < 0.75 R.
  *
+ * A nunatak (-dome_nunatak_height above zero): within a disc the bed is at this elevation
+ * instead of zero, a pillar with vertical walls. The ice on it is what remains of the
+ * dome above the bed, but at least -dome_nunatak_ice: bare rock by default if the
+ * pillar is higher than the dome. The disc is at the distance -dome_nunatak_position
+ * (a fraction of R) from the center, 30 degrees from the x axis, so that its walls are
+ * not aligned with the grid. This is a test of "rock cannot push ice" (-rock_clip); the
+ * comparison to the SIA is switched off. With -dome_nunatak_flush the bed in the disc is
+ * at the surface of the dome instead: bare rock that does not stand above the ice, which
+ * is what a nunatak of any height should act like.
+ *
  * Options: -dome_shape (bueler, parabola), -dome_radius (m; default: 3/8 of the smaller
- * side of the domain), -dome_thickness (H_0, m), -dome_beta (Pa a/m).
+ * side of the domain), -dome_thickness (H_0, m), -dome_beta (Pa a/m),
+ * -dome_nunatak_height (m; default: 0, no nunatak), -dome_nunatak_radius (m; default:
+ * R / 8), -dome_nunatak_position (default: 0.5), -dome_nunatak_ice (m; default: 0),
+ * -dome_nunatak_flush.
  */
 class MolhoDome : public MolhoProblem {
 public:
@@ -389,7 +402,26 @@ public:
     m_beta = beta * seconds_per_year; // Pa s / m
     m_tauc = m_beta * physics.physics.sliding_u_threshold;
 
-    has_exact         = (config.sliding_law == BLATTER_SLIDING_PSEUDO_PLASTIC and config.sliding_q == 1.0);
+    PetscReal height = 0.0, radius = R / 8.0, position = 0.5, ice = 0.0;
+    PetscOptionsGetReal(NULL, NULL, "-dome_nunatak_height", &height, NULL);
+    PetscOptionsGetReal(NULL, NULL, "-dome_nunatak_radius", &radius, NULL);
+    PetscOptionsGetReal(NULL, NULL, "-dome_nunatak_position", &position, NULL);
+    PetscOptionsGetReal(NULL, NULL, "-dome_nunatak_ice", &ice, NULL);
+    PetscBool flush = PETSC_FALSE;
+    PetscOptionsGetBool(NULL, NULL, "-dome_nunatak_flush", &flush, NULL);
+    m_nunatak_flush = (flush == PETSC_TRUE);
+    if (not(height >= 0.0 and radius > 0.0 and ice >= 0.0)) {
+      throw std::runtime_error("-dome_nunatak_height and -dome_nunatak_ice cannot be negative, "
+                               "-dome_nunatak_radius has to be positive");
+    }
+    m_nunatak_height = height;
+    m_nunatak_radius = radius;
+    m_nunatak_ice    = ice;
+    m_xn             = m_xc + position * R * std::cos(M_PI / 6.0);
+    m_yn             = m_yc + position * R * std::sin(M_PI / 6.0);
+
+    has_exact = (config.sliding_law == BLATTER_SLIDING_PSEUDO_PLASTIC and config.sliding_q == 1.0 and
+                 not nunatak());
     exact_description = "the SIA where 0.25 R < r < 0.75 R (not an exact solution)";
   }
 
@@ -397,6 +429,12 @@ public:
     std::ostringstream result;
     result << "dome (" << m_shape << "), radius " << m_R / 1e3 << " km, thickness " << m_H0 << " m, basal resistance "
            << m_beta / seconds_per_year << " Pa a/m";
+    if (m_nunatak_flush) {
+      result << "; a nunatak flush with the surface of the dome, radius " << m_nunatak_radius / 1e3 << " km";
+    } else if (nunatak()) {
+      result << "; a nunatak " << m_nunatak_height << " m high, radius " << m_nunatak_radius / 1e3 << " km, with "
+             << m_nunatak_ice << " m of ice on it";
+    }
     return result.str();
   }
 
@@ -404,9 +442,18 @@ public:
     double H, dH;
     profile(std::hypot(x - m_xc, y - m_yc), H, dH);
 
-    p.bed       = 0.0;
+    p.bed = 0.0;
+    if (nunatak() and std::hypot(x - m_xn, y - m_yn) < m_nunatak_radius) {
+      if (m_nunatak_flush) {
+        p.bed = H;
+        H     = 0.0;
+      } else {
+        p.bed = m_nunatak_height;
+        H     = std::max(H - m_nunatak_height, m_nunatak_ice);
+      }
+    }
     p.thickness = H;
-    p.surface   = H;
+    p.surface   = p.bed + H;
     p.tauc      = m_tauc;
     p.hardness  = m_config.hardness();
   }
@@ -440,6 +487,10 @@ public:
   }
 
 private:
+  bool nunatak() const {
+    return m_nunatak_flush or m_nunatak_height > 0.0;
+  }
+
   //! thickness and its derivative with respect to r
   void profile(double r, double &H, double &dH) const {
     H  = 0.0;
@@ -457,6 +508,8 @@ private:
   bool        m_ssa;
   std::string m_shape;
   double      m_xc, m_yc, m_R, m_H0, m_beta, m_tauc, m_p, m_q;
+  double      m_nunatak_height, m_nunatak_radius, m_nunatak_ice, m_xn, m_yn;
+  bool        m_nunatak_flush;
 };
 
 } // end of the anonymous namespace

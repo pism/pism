@@ -30,7 +30,7 @@ See [PORTING_NOTES.md](PORTING_NOTES.md) for what was learned and what a port of
 ```bash
 cmake -S . -B build
 cmake --build build -j
-ctest --test-dir build -j 6            # all 598 tests: about 2 minutes on a 12-core laptop
+ctest --test-dir build -j 6            # all 612 tests: about 2 minutes on a 12-core laptop
 ctest --test-dir build -j 6 -LE long   # skip solves of 3D problems
 ctest --test-dir build -j 6 -R molho   # the MOLHO solver only (108 tests, 15 seconds)
 ```
@@ -303,6 +303,7 @@ python scripts/molho-vs-blatter.py build --np 4
 | `-problem` | `ismip_hom_a` ... `ismip_hom_d`, `slab` (an inclined slab; exact solution), `manufactured` (a manufactured solution; periodic), `dome` (a dome on ice-free ground: an ice margin; not periodic; needs `-H_reg`) |
 | `-H_reg` | thin-ice regularization, m (default: 0, none). With it the equations are used on the whole grid and the ice thickness can be zero: `1/H^2` becomes `1/(H^2 + H_reg^2)` and a "spring" holds the deformational velocity where ice is thinner than `H_reg`. This is how ice margins are handled (GLIDE's approach; GLIDE uses 10 to 25 m). It slows down thicker ice a little: with 25 m by 0.5% where the ice is 2 km thick |
 | `-H_reg_strain_rate` | the strain rate (1/year) at which the viscosity of that spring is computed (default: `1e-3`, GLIDE's value; `0` uses the viscosity regularization `-viscosity_eps`, which is far too stiff with PISM's default) |
+| `-rock_clip` | "rock cannot push ice": where the base of the ice (or bare rock) at a node is above the ice surface at a neighbor, the part above does not count in the driving stress. The value is the width of the transition, m (default: `20`, GLIDE's value; negative: no clip). Changes nothing elsewhere (section 7.9 of the notes) |
 | `-assembly`, `-ceed`, `-jacobian_mf`, `-picard`, `-verify`, `-verify_only` | as for `blatter` |
 | `-ssa` | set the deformational velocity to zero: the SSA |
 | `-mg_matrix_free` | libCEED, with `-molho_pc_type mg`: no assembled Jacobian except on the coarsest level. Jacobians are applied matrix-free, smoothers get their diagonal blocks from libCEED, operators of coarse levels are computed on coarse grids. On a GPU: 7.5 times less memory and 1.25 times faster than Galerkin coarse operators once set up; on CPUs: a quarter of the memory, twice the time (section 7.9 of the notes) |
@@ -316,9 +317,12 @@ python scripts/molho-vs-blatter.py build --np 4
 | `-molho_...` | solver options. Default preconditioner: algebraic multigrid (GAMG) with point-block Jacobi smoothing (`-molho_mg_levels_pc_type pbjacobi_spmv`, implemented in `src/pbjacobi.cc`) |
 | `-slab_slope`, `-slab_thickness`, `-slab_beta` | the slab: surface slope (degrees), thickness (m), basal resistance (Pa a/m) |
 | `-dome_shape`, `-dome_radius`, `-dome_thickness`, `-dome_beta` | the dome: `bueler` (default: the SIA steady state, a cliff at the margin) or `parabola` (thickness goes to zero linearly); radius (m; default: 3/8 of the domain), thickness at the center (m), basal resistance (Pa a/m), which also covers the ice-free ground |
+| `-dome_nunatak_height`, `-dome_nunatak_radius`, `-dome_nunatak_position`, `-dome_nunatak_ice`, `-dome_nunatak_flush` | a pillar of rock in the dome: the elevation of its top (m; default: 0, none), its radius (m; default: 1/8 of the dome's), the distance of its center from the dome's (a fraction of the dome's radius; default: 0.5), the thickness of ice on it (m; default: 0); with `-dome_nunatak_flush` the rock is at the surface of the dome instead (`tests/molho/nunatak.opts`) |
 
 Limits:
 
+- Rock that stands above the ice (nunataks, valley walls) is handled by `-rock_clip`
+  (section 7.9 of the notes), tested with one pillar of rock in the dome only.
 - Ice margins on land only, and only with `-H_reg` (section 7.8 of the notes): the
   equations are solved on the whole grid, ice-free ground included, so the set of
   elements never changes and the bed has to resist sliding everywhere (a positive yield

@@ -16,6 +16,7 @@
 #                   assembled (native, libCEED) versus matrix-free (-mg_matrix_free)
 #   molho.*dome*, molho.*thin_ice*  ice margins: a dome on ice-free ground, solved on the
 #                   whole grid with the thin-ice regularization (-H_reg); see "Ice margins"
+#   molho.*nunatak* "rock cannot push ice": the dome with rock that stands above the ice
 #
 # Uses BLATTER_CEED_BACKENDS and BLATTER_TEST_OPTIONS (see ../CMakeLists.txt). On a GPU add
 # "-molho_dm_vec_type;cuda;-molho_dm_mat_type;aijcusparse" to BLATTER_TEST_OPTIONS.
@@ -194,7 +195,7 @@ endforeach()
 
 ### Ice margins: the thin-ice regularization (-H_reg) and a dome on ice-free ground
 #
-# The dome is not periodic, a third of its nodes are ice-free and its margin is a cliff
+# The dome is not periodic, 56% of its nodes are ice-free and its margin is a cliff
 # one grid cell wide (dome.opts: 65 x 65 nodes, so it can be coarsened twice).
 
 # operators, including a grid with an even and an odd number of nodes that is split into
@@ -246,6 +247,40 @@ foreach(np 1 2)
 endforeach()
 molho_run(matrix_free dome:ssa 2 dome --ksp-slack 2 --galerkin-ksp-slack 10 --
   -ceed ${default_backend} ${molho_mg} -molho_mg_coarse_pc_type gamg -ssa)
+
+### "Rock cannot push ice"
+#
+# nunatak.opts: the dome with a pillar of rock (radius 30 km) that stands 1500 m above the
+# ice around it. The surface elevation of its ice-free nodes is the one of the rock, and
+# without the clip of the driving stress (-rock_clip, molho_rock_clip()) the ice next to
+# it slides 10 times faster than it should, more on a finer grid.
+
+# operators: the correction of the load vector is a part of the residual
+foreach(np 1 2 4)
+  molho(verify:nunatak:np${np} ${np} nunatak -verify_only -ceed ${default_backend})
+endforeach()
+molho(verify:nunatak:uneven 3 nunatak -verify_only -ceed ${default_backend}
+  -Mx 40 -My 37 -dx 16410 -dy 17777)
+# 200 m of ice on top of the pillar: its base is above the surface of the ice around it
+molho(verify:nunatak:ice 2 nunatak -verify_only -ceed ${default_backend} -dome_nunatak_ice 200)
+foreach(backend ${other_backends})
+  molho(verify:nunatak:${backend} 2 nunatak -verify_only -ceed ${backend})
+endforeach()
+
+# libCEED versus native
+molho_run(pair nunatak:lu 1 nunatak -- -ceed ${default_backend} ${molho_lu})
+
+# The solution must not depend on the height of the pillar, bare or with ice on it.
+foreach(assembly native ceed)
+  molho_run(rock nunatak:${assembly} 1 nunatak --
+    -assembly ${assembly} -ceed ${default_backend} ${molho_lu})
+  molho_run(rock nunatak:ice:${assembly} 1 nunatak --
+    -assembly ${assembly} -ceed ${default_backend} ${molho_lu} -dome_nunatak_ice 200)
+endforeach()
+
+# multigrid: rock inside the ice sheet is one more margin
+molho_run(matrix_free nunatak:np2 2 nunatak --ksp-slack 2 --galerkin-ksp-slack 10 --
+  -ceed ${default_backend} ${molho_mg} -molho_mg_coarse_pc_type gamg)
 
 # Picard iteration (linear convergence; full steps: see ../CMakeLists.txt)
 molho_run(pair ismip-hom-c-010:picard 1 ismip-hom-c-010 --tolerance 1e-7 --

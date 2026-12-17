@@ -261,6 +261,66 @@ PetscErrorCode setup_operators(MolhoApp *app, const std::vector<CeedInt> &elemen
     PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
   }
 
+  // load: "rock cannot push ice", a correction of the driving stress (molho_rock_clip()).
+  // The corrections of an element are its own (two components at each of its four
+  // nodes), so they are in a vector with a strided restriction: a field that is not
+  // continuous across elements. They are computed on the host, once per geometry.
+  if (not jacobian_only and app->rock_clip >= 0.0) {
+    std::vector<CeedScalar> c((size_t)n * 4 * 2, 0.0);
+    bool                    clipped = false;
+    {
+      // the order of nodes in create_element_list()
+      const int         i_offset[4] = { 0, 1, 0, 1 }, j_offset[4] = { 0, 0, 1, 1 };
+      const CeedScalar *g;
+      PetscCallCeed(ceed, CeedVectorGetArrayRead(geometry, CEED_MEM_HOST, &g));
+      for (CeedInt e = 0; e < n; ++e) {
+        double s[4], H[4], cx[4], cy[4];
+        for (int k = 0; k < 4; ++k) {
+          const CeedScalar *node = g + (size_t)G_SIZE * elements[4 * e + k];
+          s[k]                   = node[G_SURFACE];
+          H[k]                   = node[G_THICKNESS];
+        }
+        if (molho_rock_clip(app->rock_clip, s, H, i_offset, j_offset, cx, cy)) {
+          clipped = true;
+          for (int k = 0; k < 4; ++k) {
+            c[(4 * e + k) * 2 + 0] = cx[k];
+            c[(4 * e + k) * 2 + 1] = cy[k];
+          }
+        }
+      }
+      PetscCallCeed(ceed, CeedVectorRestoreArrayRead(geometry, &g));
+    }
+
+    if (clipped) {
+      CeedVector          corrections;
+      CeedElemRestriction restr_c;
+      CeedQFunction       qf;
+      CeedOperator        op;
+
+      // 4 nodes per element, as many as it has quadrature points
+      PetscCall(create_strided_restriction(ceed, n, 2, &restr_c));
+      PetscCallCeed(ceed, CeedVectorCreate(ceed, (CeedSize)c.size(), &corrections));
+      PetscCallCeed(ceed, CeedVectorSetArray(corrections, CEED_MEM_HOST, CEED_COPY_VALUES, c.data()));
+
+      PetscCall(create_qfunction(ceed, molho_qf_rock_clip, d->context, &qf));
+      PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "dc", 2 * 2, CEED_EVAL_GRAD));
+      PetscCallCeed(ceed, CeedQFunctionAddInput(qf, "qdata", MOLHO_QDATA_SIZE, CEED_EVAL_NONE));
+      PetscCallCeed(ceed, CeedQFunctionAddOutput(qf, "v", 4, CEED_EVAL_INTERP));
+
+      PetscCallCeed(ceed, CeedOperatorCreate(ceed, qf, CEED_QFUNCTION_NONE, CEED_QFUNCTION_NONE, &op));
+      PetscCallCeed(ceed, CeedOperatorSetField(op, "dc", restr_c, basis_x, CEED_VECTOR_ACTIVE));
+      PetscCallCeed(ceed, CeedOperatorSetField(op, "qdata", restr_qdata, CEED_BASIS_NONE, qdata));
+      PetscCallCeed(ceed, CeedOperatorSetField(op, "v", restr_u, basis_u, CEED_VECTOR_ACTIVE));
+
+      PetscCallCeed(ceed, CeedOperatorApplyAdd(op, corrections, load, CEED_REQUEST_IMMEDIATE));
+
+      PetscCallCeed(ceed, CeedOperatorDestroy(&op));
+      PetscCallCeed(ceed, CeedQFunctionDestroy(&qf));
+      PetscCallCeed(ceed, CeedElemRestrictionDestroy(&restr_c));
+      PetscCallCeed(ceed, CeedVectorDestroy(&corrections));
+    }
+  }
+
   // load: the source term of a manufactured solution, evaluated at quadrature points on
   // the host and passed to libCEED as data
   if (not jacobian_only and app->problem->has_source) {

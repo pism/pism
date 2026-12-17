@@ -30,14 +30,15 @@ ranks):
 | All three sliding laws with q = 0.25 | same as above |
 | libCEED versus native: solutions, same solver options | 1e-9 or better; the same number of SNES iterations |
 
-All of this is in `ctest`: 598 tests (443 of the Blatter solver, 155 of MOLHO), all
+All of this is in `ctest`: 612 tests (443 of the Blatter solver, 169 of MOLHO), all
 passing on the laptop.
 
 On GPUs (`/gpu/cuda/gen` and `/gpu/cuda/ref`, `cuda` vectors, `aijcusparse` matrices):
 the Blatter suite configured for the two CUDA backends passes (287 tests, including the
 marine case with its 100-point quadrature), with the same operator-level agreement as on
 CPUs. The MOLHO suite passed when it was last run there (92 tests, then the 18 tests of
-multigrid levels, then the 23 tests of ice margins, section 7.8).
+multigrid levels, then the 23 tests of ice margins, section 7.8); the 14 tests of
+section 7.9 have not run on a GPU.
 
 The main results:
 
@@ -739,10 +740,62 @@ Limits:
   solver finds (Newton diverges with a direct solver, too): nothing holds the dome.
 - At the edge of a domain that is not periodic the natural boundary condition applies.
   Not tested with ice at the edge.
-- "Rock cannot push ice" (GLIDE's clip of the driving stress next to a bed higher than
-  the ice surface) is not here: the dome's bed is flat.
 
-### 7.9 Not done
+### 7.9 Rock cannot push ice
+
+On the whole grid the surface elevation of an ice-free node is the one of the rock. Next
+to rock that stands above the ice (a nunatak, a fjord wall) the driving stress
+`rho g H grad(s)` then contains the height of the rock and pushes the ice away from it,
+harder on a finer grid. (PISM's finite element solvers leave out elements with ice-free
+nodes, so they never see it.) GLIDE's remedy (`stress.cu`): at the facet between two
+cells, the part of a cell's base that stands above the other cell's surface is removed
+from its surface, `s_eff = s - clip(base - s_other)`. The clip is zero unless a base is
+above a surface and has a continuous derivative (`e^2 / (2 d)` up to `d` = 20 m,
+`e - d / 2` beyond).
+
+Here (`molho_rock_clip()` in `grid.cc`; `-rock_clip d`, on by default with GLIDE's `d`):
+
+- The gradient of a Q1 function is made of its differences along the four edges of an
+  element, so GLIDE's rule for a pair of cells is applied to the pair of nodes of each
+  edge. Nothing else is needed: no list of margin elements, no node types.
+- It is a correction of the load vector that is exactly zero where nothing is clipped:
+  every earlier test gives the result it gave before. The Jacobian does not change.
+- libCEED: the corrections belong to an element (two values at each of its four nodes),
+  so they are a field with a strided restriction, i.e. one that is not continuous across
+  elements, evaluated with the usual basis. They are computed on the host, once per
+  geometry.
+
+The test (`tests/molho/nunatak.opts`): the dome with a pillar of rock, 30 km in radius,
+that stands 1500 m or more above the ice around it. Largest basal speed (m/year) within
+75 km of its center:
+
+| | 65 x 65 (10 km) | 129 x 129 (5 km) |
+|---|---|---|
+| rock flush with the ice surface, no clip (what a nunatak should act like) | 22.2 | 27.7 |
+| pillar 4000 m or 8000 m high, clip | 22.6 | 27.9 |
+| pillar 4000 m high, no clip | 255 | 479 |
+| pillar 8000 m high, no clip | 899 | 1801 |
+
+- With the clip the solution does not depend on the height of the pillar (2e-15) and is
+  within 1.1% of the one with flush rock (depth-averaged velocity near the pillar).
+- 200 m of ice on top of the pillar (a base above the surface of the ice next to it):
+  independent of the height, too. Without the clip: 14,000 to 120,000 m/year.
+- Multigrid is not affected: 40 KSP iterations with Galerkin coarse operators, operators
+  on coarse grids and matrix-free levels (129 x 129), as without the pillar.
+- 14 tests (`molho.*nunatak*`), among them one that solves with two heights and requires
+  equal solutions with the clip and different ones without. Not run on a GPU yet.
+
+Limits:
+
+- Ice on a terrace drives the element next to it with the mean thickness of that
+  element (GLIDE's `H_avg H_upper / dx`), so at such a cliff the result depends on the
+  grid, as it does at the cliff of the dome's margin: with 200 m of ice on the pillar
+  the ice next to it moves at 771 m/year on the 10 km grid and at 1297 on the 5 km one.
+- Tested with this pillar only: no real topography, no fjord.
+- GLIDE needs the continuous derivative because it solves for the thickness, too.
+  Nothing here differentiates with respect to the thickness.
+
+### 7.10 Not done
 
 - Dirichlet boundaries, real geometries, floating ice.
 - A comparison of `-ssa` to PISM's SSAFEM on the same problem.

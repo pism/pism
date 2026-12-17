@@ -35,7 +35,7 @@
 
 extern "C" {
 extern const BlatterQFunction molho_qf_setup, molho_qf_coordinates, molho_qf_residual, molho_qf_jacobian,
-    molho_qf_driving_stress, molho_qf_source, molho_qf_invert_blocks, molho_qf_apply_blocks;
+    molho_qf_driving_stress, molho_qf_rock_clip, molho_qf_source, molho_qf_invert_blocks, molho_qf_apply_blocks;
 }
 
 /*! libCEED objects and the PETSc vectors used to apply them (see CeedData in ceed/internal.hh). */

@@ -47,6 +47,10 @@ static const char help[] =
     "  -H_reg_strain_rate <value>  the strain rate (1/year) used to compute the viscosity of\n"
     "                      the \"spring\" that holds the deformational velocity where ice is\n"
     "                      thinner than H_reg (default: 1e-3)\n"
+    "  -rock_clip <value>  \"rock cannot push ice\": where the base of the ice (or bare rock) at\n"
+    "                      a node is above the ice surface at a neighbor, the part above does\n"
+    "                      not count in the driving stress; the value is the width of the\n"
+    "                      transition, m (default: 20, GLIDE's value; negative: no clip)\n"
     "  -beta_max <value>   (ISMIP-HOM) upper limit of the basal resistance, Pa a/m (default: 1e8)\n"
     "  -verify             compare native and libCEED residuals and Jacobians at a random state\n"
     "  -verify_only        stop after -verify (no solve)\n"
@@ -505,7 +509,7 @@ PetscErrorCode run(PetscBool *success) {
        output[PETSC_MAX_PATH_LEN] = "";
   PetscBool matrix_free = PETSC_FALSE, picard = PETSC_FALSE, ssa = PETSC_FALSE, verify = PETSC_FALSE,
             verify_only = PETSC_FALSE, save = PETSC_FALSE, mg_matrix_free = PETSC_FALSE, probe_blocks = PETSC_TRUE;
-  PetscReal verify_tolerance = 1e-10, max_error = 0.0, H_reg = 0.0, spring_strain_rate = 1e-3;
+  PetscReal verify_tolerance = 1e-10, max_error = 0.0, H_reg = 0.0, spring_strain_rate = 1e-3, rock_clip = 20.0;
   PetscInt  n_verify_levels = 1, n_solves = 1;
   char      coarse_inputs[64] = "average";
 
@@ -530,6 +534,7 @@ PetscErrorCode run(PetscBool *success) {
   PetscCall(PetscOptionsGetReal(NULL, NULL, "-max_error", &max_error, NULL));
   PetscCall(PetscOptionsGetReal(NULL, NULL, "-H_reg", &H_reg, NULL));
   PetscCall(PetscOptionsGetReal(NULL, NULL, "-H_reg_strain_rate", &spring_strain_rate, NULL));
+  PetscCall(PetscOptionsGetReal(NULL, NULL, "-rock_clip", &rock_clip, NULL));
 
   if (verify_only) {
     verify = PETSC_TRUE;
@@ -549,6 +554,7 @@ PetscErrorCode run(PetscBool *success) {
              PETSC_ERR_ARG_WRONG, "-H_reg needs a positive -H_reg_strain_rate or a positive -viscosity_eps");
 
   app.physics        = molho_physics(app.config, H_reg, spring_strain_rate / seconds_per_year);
+  app.rock_clip      = rock_clip;
   app.use_picard     = (picard == PETSC_TRUE);
   app.ssa            = (ssa == PETSC_TRUE);
   app.ceed_assembly  = use_ceed;

@@ -179,6 +179,31 @@ CEED_QFUNCTION(MolhoDrivingStress)(void *ctx, CeedInt Q, const CeedScalar *const
   return CEED_ERROR_SUCCESS;
 }
 
+/* "Rock cannot push ice": a correction of the driving stress (a part of the load vector;
+ * see molho_rock_clip() in molho.hh). Inputs: "dc" (derivatives of a field with two
+ * components and four values per element that are not shared with other elements: the
+ * corrections of the differences of the surface elevation along x and along y), "qdata".
+ * Output: "v".
+ */
+CEED_QFUNCTION(MolhoRockClip)(void *ctx, CeedInt Q, const CeedScalar *const *in, CeedScalar *const *out) {
+  const MolhoContext *context          = (const MolhoContext *)ctx;
+  const CeedScalar(*dc)[2][CEED_Q_VLA] = (const CeedScalar(*)[2][CEED_Q_VLA])in[0];
+  const CeedScalar(*qdata)[CEED_Q_VLA] = (const CeedScalar(*)[CEED_Q_VLA])in[1];
+  CeedScalar(*v)[CEED_Q_VLA]           = (CeedScalar(*)[CEED_Q_VLA])out[0];
+
+  CeedPragmaSIMD for (CeedInt i = 0; i < Q; i++) {
+    const CeedScalar c_x = dc[0][0][i] * qdata[1][i] + dc[1][0][i] * qdata[3][i],
+                     c_y = dc[0][1][i] * qdata[2][i] + dc[1][1][i] * qdata[4][i];
+    const CeedScalar C   = qdata[0][i] * context->physics.rho_ice_g * qdata[5][i];
+
+    v[0][i] = -C * c_x;
+    v[1][i] = -C * c_y;
+    v[2][i] = 0.0;
+    v[3][i] = 0.0;
+  }
+  return CEED_ERROR_SUCCESS;
+}
+
 /* A source term given at quadrature points: the right hand side of the equations, so it
  * enters the residual with the minus sign. Inputs: "F" (4 components), "qdata". Output: "v".
  */

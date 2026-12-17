@@ -197,6 +197,49 @@ PetscErrorCode molho_destroy_grid(MolhoApp *app) {
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+namespace {
+//! GLIDE's clip: zero for e <= 0, e^2 / (2 d) for 0 < e < d, e - d / 2 beyond.
+double clip(double e, double d) {
+  if (e <= 0.0) {
+    return 0.0;
+  }
+  if (e < d) {
+    return 0.5 * e * e / d;
+  }
+  return e - 0.5 * d;
+}
+} // namespace
+
+bool molho_rock_clip(double scale, const double surface[4], const double thickness[4], const int i_offset[4],
+                     const int j_offset[4], double cx[4], double cy[4]) {
+  for (int k = 0; k < 4; ++k) {
+    cx[k] = 0.0;
+    cy[k] = 0.0;
+  }
+  if (scale < 0.0) {
+    return false;
+  }
+
+  bool result = false;
+  // edges from the node a to the node b
+  for (int a = 0; a < 4; ++a) {
+    for (int b = 0; b < 4; ++b) {
+      const bool along_x = (i_offset[a] == 0 and i_offset[b] == 1 and j_offset[a] == j_offset[b]),
+                 along_y = (j_offset[a] == 0 and j_offset[b] == 1 and i_offset[a] == i_offset[b]);
+      if (not(along_x or along_y)) {
+        continue;
+      }
+      const double c = (clip((surface[b] - thickness[b]) - surface[a], scale) -
+                        clip((surface[a] - thickness[a]) - surface[b], scale));
+      if (c != 0.0) {
+        (along_x ? cx : cy)[b] = c;
+        result                 = true;
+      }
+    }
+  }
+  return result;
+}
+
 /*!
  * Set input fields at all nodes (ghosts included) and the vectors describing prescribed
  * degrees of freedom.
@@ -212,7 +255,7 @@ PetscErrorCode molho_init_parameters(MolhoApp *app) {
   // thickness, yield stress
   PetscReal minima[2] = { PETSC_MAX_REAL, PETSC_MAX_REAL }, global_minima[2] = { 0.0, 0.0 };
   PetscReal maxima[2] = { 0.0, 0.0 }, global_maxima[2] = { 0.0, 0.0 }; // thickness, hardness
-  PetscInt  ice_free = 0, global_ice_free = 0;
+  PetscInt  ice_free = 0, global_ice_free = 0, clipped = 0, global_clipped = 0;
   {
     MolhoParameters **P;
     PetscCall(DMDAVecGetArray(app->da_p, app->P_local, &P));
@@ -234,7 +277,32 @@ PetscErrorCode molho_init_parameters(MolhoApp *app) {
         maxima[1] = std::max(maxima[1], (PetscReal)P[j][i].hardness);
       }
     }
+    // "rock cannot push ice": count the elements (each on the rank that owns its lower
+    // left node) in which the driving stress is clipped
+    for (PetscInt j = info.ys; j < info.ys + info.ym; j++) {
+      for (PetscInt i = info.xs; i < info.xs + info.xm; i++) {
+        if (i + 1 >= info.gxs + info.gxm or j + 1 >= info.gys + info.gym) {
+          continue;
+        }
+        const int    i_offset[4] = { 0, 1, 0, 1 }, j_offset[4] = { 0, 0, 1, 1 };
+        double       s[4], H[4], cx[4], cy[4];
+        for (int k = 0; k < 4; ++k) {
+          s[k] = P[j + j_offset[k]][i + i_offset[k]].surface;
+          H[k] = P[j + j_offset[k]][i + i_offset[k]].thickness;
+        }
+        if (molho_rock_clip(app->rock_clip, s, H, i_offset, j_offset, cx, cy)) {
+          clipped += 1;
+        }
+      }
+    }
     PetscCall(DMDAVecRestoreArray(app->da_p, app->P_local, &P));
+  }
+  PetscCallMPI(MPI_Allreduce(&clipped, &global_clipped, 1, MPIU_INT, MPI_SUM, app->comm));
+  if (global_clipped > 0) {
+    PetscCall(PetscPrintf(app->comm,
+                          "rock cannot push ice: the driving stress is clipped in %" PetscInt_FMT
+                          " elements (-rock_clip %g m)\n",
+                          global_clipped, app->rock_clip));
   }
   PetscCallMPI(MPI_Allreduce(minima, global_minima, 2, MPIU_REAL, MPIU_MIN, app->comm));
   PetscCallMPI(MPI_Allreduce(maxima, global_maxima, 2, MPIU_REAL, MPIU_MAX, app->comm));

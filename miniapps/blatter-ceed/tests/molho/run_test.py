@@ -6,6 +6,7 @@
   run_test.py [common options] smoothers OPTIONS_FILE [-- solver options]
   run_test.py [common options] block_sizes OPTIONS_FILE [-- solver options]
   run_test.py [common options] matrix_free OPTIONS_FILE [-- solver options]
+  run_test.py [common options] rock OPTIONS_FILE [-- solver options]
 
 pair:  run a case with "-assembly native" and "-assembly ceed" using the same solver
        options. Solutions have to agree and iteration counts have to be the same.
@@ -34,6 +35,13 @@ matrix_free: geometric multigrid with operators of coarse levels computed on coa
        require that the others need at most N more KSP iterations. (At an ice margin
        coarse operators computed from averaged inputs can be much worse than Galerkin
        ones: this is what averaging the "spring" coefficient of thin ice prevents.)
+
+rock:  "rock cannot push ice". The options file describes a dome with a nunatak that
+       stands above the ice (-dome_nunatak_height). The solution must not depend on how
+       high the nunatak is: run it as it is and twice as high, solutions have to agree
+       and iteration counts have to be the same. Without the clip of the driving stress
+       (-rock_clip -1) the two solutions have to differ (or this test cannot see the
+       problem).
 
 Needs NumPy only.
 """
@@ -202,6 +210,31 @@ def matrix_free(args, options):
     return ok
 
 
+def rock(args, options):
+    height = float(read_options(args.options_file)["-dome_nunatak_height"])
+    higher = ["-dome_nunatak_height", str(2 * height)]
+
+    low = run(args, options)
+    high = run(args, options + higher)
+    low_unclipped = run(args, options + ["-rock_clip", "-1"])
+    high_unclipped = run(args, options + higher + ["-rock_clip", "-1"])
+
+    ok = check(low.reason.startswith("CONVERGED"), "nunatak {} m: {}".format(height, low.reason))
+    ok &= check(high.reason.startswith("CONVERGED"), "nunatak {} m: {}".format(2 * height, high.reason))
+
+    ok &= check(low.snes == high.snes, "SNES iterations: {}, {}".format(low.snes, high.snes))
+    ok &= check(abs(low.ksp - high.ksp) <= args.ksp_slack,
+                "KSP iterations: {}, {} (allowed difference: {})".format(low.ksp, high.ksp, args.ksp_slack))
+
+    d = np.abs(high.solution - low.solution).max() / np.abs(low.solution).max()
+    ok &= check(d <= args.tolerance,
+                "max |higher - lower| / max |lower| = {:.3e} (tolerance {:.1e})".format(d, args.tolerance))
+
+    d = np.abs(high_unclipped.solution - low_unclipped.solution).max() / np.abs(low_unclipped.solution).max()
+    ok &= check(d > 1e-3, "without the clip: max |higher - lower| / max |lower| = {:.3e} (has to exceed 1e-3)".format(d))
+    return ok
+
+
 def rate(args, options):
     grid = read_options(args.options_file)
     Mx, My, dx, dy = int(grid["-Mx"]), int(grid["-My"]), float(grid["-dx"]), float(grid["-dy"])
@@ -244,17 +277,17 @@ if __name__ == "__main__":
     parser.add_argument("--mpiexec", default="", help="mpiexec (run without it if empty)")
     parser.add_argument("--np-flag", default="-n")
     parser.add_argument("--np", type=int, default=1, help="number of MPI processes")
-    parser.add_argument("--tolerance", type=float, default=1e-9, help="tolerance for solutions (pair)")
+    parser.add_argument("--tolerance", type=float, default=1e-9, help="tolerance for solutions (pair, rock, ...)")
     parser.add_argument("--ksp-slack", type=int, default=0, help="allowed difference of KSP iteration counts (pair, smoothers, block_sizes)")
     parser.add_argument("--min-rate", type=float, default=1.9, help="required convergence rate (rate)")
     parser.add_argument("--galerkin-ksp-slack", type=int, default=-1,
                         help="matrix_free: also compare KSP iteration counts to multigrid with Galerkin coarse "
                         "operators, allowing this many more (default: no comparison)")
-    parser.add_argument("command", choices=["pair", "rate", "smoothers", "block_sizes", "matrix_free"])
+    parser.add_argument("command", choices=["pair", "rate", "smoothers", "block_sizes", "matrix_free", "rock"])
     parser.add_argument("options_file")
     args = parser.parse_args(argv)
 
     commands = {"pair": pair, "rate": rate, "smoothers": smoothers, "block_sizes": block_sizes,
-                "matrix_free": matrix_free}
+                "matrix_free": matrix_free, "rock": rock}
     success = commands[args.command](args, options)
     sys.exit(0 if success else 1)

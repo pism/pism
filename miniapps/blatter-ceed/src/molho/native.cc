@@ -176,9 +176,28 @@ PetscErrorCode molho_native_function(DMDALocalInfo *info, const MolhoField **x, 
       MolhoParameters p[4];
       nodal_values(E, i, j, x, mask, bc, P, X, M, p);
 
+      // "rock cannot push ice": a correction of the surface gradient (see molho_rock_clip())
+      double cx[4], cy[4];
+      bool   clipped = false;
+      {
+        double s[4], H[4];
+        for (int k = 0; k < Element::n_chi; ++k) {
+          s[k] = p[k].surface;
+          H[k] = p[k].thickness;
+        }
+        clipped = molho_rock_clip(app->rock_clip, s, H, E.i_offset, E.j_offset, cx, cy);
+      }
+
       for (int q = 0; q < Element::n_pts; ++q) {
-        const Point  r = evaluate(*app, E, q, i, j, X, p);
+        Point        r = evaluate(*app, E, q, i, j, X, p);
         const double W = E.weight / scaling, eH = r.eta * r.H, shear = 4.0 * k2 * (r.eta * r.H * r.D + r.sigma);
+
+        if (clipped) {
+          for (int k = 0; k < Element::n_chi; ++k) {
+            r.s_x -= E.dx[q][k] * cx[k];
+            r.s_y -= E.dy[q][k] * cy[k];
+          }
+        }
 
         double source[4] = { 0.0, 0.0, 0.0, 0.0 };
         if (app->problem->has_source) {

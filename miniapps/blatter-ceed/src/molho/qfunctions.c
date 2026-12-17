@@ -28,6 +28,7 @@ const BlatterQFunction molho_qf_coordinates    = {MolhoCoordinates, MolhoCoordin
 const BlatterQFunction molho_qf_residual       = {MolhoResidual, MolhoResidual_loc};
 const BlatterQFunction molho_qf_jacobian       = {MolhoJacobian, MolhoJacobian_loc};
 const BlatterQFunction molho_qf_driving_stress = {MolhoDrivingStress, MolhoDrivingStress_loc};
+const BlatterQFunction molho_qf_rock_clip      = {MolhoRockClip, MolhoRockClip_loc};
 const BlatterQFunction molho_qf_source         = {MolhoSource, MolhoSource_loc};
 const BlatterQFunction molho_qf_invert_blocks  = {MolhoInvertBlocks, MolhoInvertBlocks_loc};
 const BlatterQFunction molho_qf_apply_blocks   = {MolhoApplyBlocks, MolhoApplyBlocks_loc};
