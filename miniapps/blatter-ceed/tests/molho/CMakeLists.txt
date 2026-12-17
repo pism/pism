@@ -17,6 +17,7 @@
 #   molho.*dome*, molho.*thin_ice*  ice margins: a dome on ice-free ground, solved on the
 #                   whole grid with the thin-ice regularization (-H_reg); see "Ice margins"
 #   molho.*nunatak* "rock cannot push ice": the dome with rock that stands above the ice
+#   molho.*marine*  floating ice, a grounding line, a calving front and open water
 #
 # Uses BLATTER_CEED_BACKENDS and BLATTER_TEST_OPTIONS (see ../CMakeLists.txt). On a GPU add
 # "-molho_dm_vec_type;cuda;-molho_dm_mat_type;aijcusparse" to BLATTER_TEST_OPTIONS.
@@ -281,6 +282,52 @@ endforeach()
 # multigrid: rock inside the ice sheet is one more margin
 molho_run(matrix_free nunatak:np2 2 nunatak --ksp-slack 2 --galerkin-ksp-slack 10 --
   -ceed ${default_backend} ${molho_mg} -molho_mg_coarse_pc_type gamg)
+
+### Floating ice and open water
+#
+# marine.opts: a slab of ice on a bed that slopes down from the center of a periodic
+# domain: grounded ice, a grounding line, an ice shelf, a calving front and open water
+# (molho_flotation(), -water_drag). The "strip" does not depend on y; the "disc" is the
+# same thing with circles for the grounding line and the front.
+set(marine_disc -marine_shape disc -My 64)
+
+# operators
+foreach(np 1 2 4)
+  molho(verify:marine:np${np} ${np} marine -verify_only -ceed ${default_backend})
+  molho(verify:marine:disc:np${np} ${np} marine -verify_only -ceed ${default_backend} ${marine_disc})
+endforeach()
+molho(verify:marine:disc:uneven 3 marine -verify_only -ceed ${default_backend} ${marine_disc} -My 48 -dy 6100)
+molho(verify:marine:disc:levels 2 marine -verify_only -ceed ${default_backend} ${marine_disc} -verify_levels 3)
+molho(verify:marine:disc:ssa 2 marine -verify_only -ceed ${default_backend} ${marine_disc} -ssa)
+# other exponents of the flotation fraction, a different sea level
+molho(verify:marine:disc:p 2 marine -verify_only -ceed ${default_backend} ${marine_disc}
+  -flotation_p 0.3 -sea_level 20)
+molho(verify:marine:disc:p0 2 marine -verify_only -ceed ${default_backend} ${marine_disc} -flotation_p 0)
+foreach(backend ${other_backends})
+  molho(verify:marine:disc:${backend} 2 marine -verify_only -ceed ${backend} ${marine_disc})
+endforeach()
+# -sea_level with a problem that has no ocean of its own: the dome in 300 m of water (its
+# margin is a cliff: grounded ice next to open water, no floating ice)
+molho(verify:dome:sea_level 2 dome -verify_only -ceed ${default_backend} -sea_level 300 -water_drag 0.09)
+
+# The strain rate of an unconfined ice shelf (Weertman): exact for the SSA up to the
+# water drag, which is 1e-6 Pa a/m here (it changes the strain rate by 5e-6). With the
+# deformational velocity the difference is 2e-4: this velocity is not zero at the
+# grounding line and stiffens the ice near it.
+foreach(assembly native ceed)
+  molho_run(shelf marine:ssa:${assembly} 1 marine --tolerance 2e-5 --
+    -assembly ${assembly} -ceed ${default_backend} ${molho_lu} -water_drag 1e-6 -ssa)
+  molho_run(shelf marine:${assembly} 2 marine --tolerance 1e-3 --
+    -assembly ${assembly} -ceed ${default_backend} ${molho_lu} -water_drag 1e-6)
+endforeach()
+
+# libCEED versus native
+molho_run(pair marine:disc:lu 1 marine -- -ceed ${default_backend} ${molho_lu} ${marine_disc})
+molho_run(pair marine:disc:gamg 2 marine --ksp-slack 4 -- -ceed ${default_backend} ${molho_gamg} ${marine_disc})
+
+# multigrid (Galerkin coarse operators need fewer iterations here: no comparison to them)
+molho_run(matrix_free marine:disc:np2 2 marine --ksp-slack 4 --
+  -ceed ${default_backend} ${molho_mg} -molho_mg_coarse_pc_type gamg ${marine_disc})
 
 # Picard iteration (linear convergence; full steps: see ../CMakeLists.txt)
 molho_run(pair ismip-hom-c-010:picard 1 ismip-hom-c-010 --tolerance 1e-7 --

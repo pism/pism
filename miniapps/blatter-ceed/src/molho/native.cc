@@ -131,7 +131,7 @@ Point evaluate(const MolhoApp &app, const Element &E, int q, PetscInt i, PetscIn
 
   r.ub = r.u - r.ud;
   r.vb = r.v - r.vd;
-  blatter_sliding(&ctx.physics, r.tauc, r.ub, r.vb, &r.beta, &r.dbeta);
+  molho_sliding(&ctx, r.tauc, r.ub, r.vb, &r.beta, &r.dbeta);
 
   return r;
 }

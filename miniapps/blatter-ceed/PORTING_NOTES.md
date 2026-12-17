@@ -30,14 +30,15 @@ ranks):
 | All three sliding laws with q = 0.25 | same as above |
 | libCEED versus native: solutions, same solver options | 1e-9 or better; the same number of SNES iterations |
 
-All of this is in `ctest`: 612 tests (443 of the Blatter solver, 169 of MOLHO), all
+All of this is in `ctest`: 634 tests (443 of the Blatter solver, 191 of MOLHO), all
 passing on the laptop.
 
 On GPUs (`/gpu/cuda/gen` and `/gpu/cuda/ref`, `cuda` vectors, `aijcusparse` matrices):
 the Blatter suite configured for the two CUDA backends passes (287 tests, including the
 marine case with its 100-point quadrature), with the same operator-level agreement as on
 CPUs. The MOLHO suite passed when it was last run there (92 tests, then the 18 tests of
-multigrid levels, the 23 tests of ice margins and the 12 tests of section 7.9).
+multigrid levels, the 23 tests of ice margins and the 12 tests of section 7.9); the 22
+tests of section 7.10 have not run on a GPU.
 
 The main results:
 
@@ -733,8 +734,7 @@ digits.
 
 Limits:
 
-- Land only. Floating ice and calving fronts need the water pressure and a drag for
-  ice-free ocean; GLIDE and PISM each have formulas, and neither is here.
+- Floating ice, calving fronts and open water: section 7.10.
 - A plastic bed weaker than the driving stress under the whole dome has no solution the
   solver finds (Newton diverges with a direct solver, too): nothing holds the dome.
 - At the edge of a domain that is not periodic the natural boundary condition applies.
@@ -795,9 +795,65 @@ Limits:
 - GLIDE needs the continuous derivative because it solves for the thickness, too.
   Nothing here differentiates with respect to the thickness.
 
-### 7.10 Not done
+### 7.10 Floating ice, the grounding line and open water
 
-- Dirichlet boundaries, real geometries, floating ice.
+GLIDE's treatment, and it needs almost no code (`molho_flotation()` in `grid.cc`, one
+line in the sliding law). With `r = rho_i / rho_w` and the water depth `d`, the
+"flotation excess" `z = r H - d` decides everything, at nodes:
+
+- Surface elevation: `max(bed + H, sea level + (1 - r) H)`, for grounded ice, floating
+  ice, bare ground and open water (`H = 0`: the sea level). GLIDE blends the two with a
+  logistic function because it differentiates with respect to `H`; here `H` is an input.
+- Basal yield stress: multiplied by `xi^p`, `xi = z / (r H)` limited to [0, 1]
+  (`-flotation_p`, default 1). Zero for floating ice; in the element with the grounding
+  line it goes to zero linearly.
+- Water drag (`-water_drag`, Pa a/m): a linear drag added to the basal resistance
+  everywhere. It is all that holds the velocity in open water, so the solver asks for it.
+- The calving front needs no boundary condition and no list of front faces: the driving
+  stress of the element between the last ice node and the first water node, integrated,
+  is `rho g (1 - r) H^2 / 2`, the force of the usual condition.
+- Options: `-sea_level` (any problem), or `-problem marine`, which has an ocean.
+- Coarse grids get these inputs by averaging, as before (GLIDE restricts its flags, too).
+
+Checks (`tests/molho/marine.opts`: a slab 300 m thick on a bed sloping down from the
+center of a periodic domain, grounded up to 100 km, afloat up to the front at 140 km,
+open water beyond; as a strip and as a disc):
+
+- An unconfined shelf of uniform thickness has the strain rate
+  `(rho g (1 - r) H / (4 B))^n` everywhere (Weertman). The SSA (`-ssa`) reproduces it
+  to 5e-6 with a water drag of 1e-6 Pa a/m, and the difference is proportional to the
+  drag: floating surface, front force and zero drag are right. With the deformational
+  velocity: 2e-4 (it is not zero at the grounding line and stiffens the ice near it).
+- Speed at the grounding line (strip, m/year) at 10, 5, 2.5, 1.25 and 0.625 km:
+  400, 497, 506, 509, 509 with `-flotation_p 1`. With `-flotation_p 0` (full drag up to
+  the grounding line): 77, 84, 82, 72, 61, i.e. not converged; this is the known
+  sensitivity to an abrupt change of the drag, and `p = 1` hides it by construction.
+- 22 tests (`molho.*marine*`, `molho.verify.dome.sea_level`): operators on 1 to 4
+  ranks, all CPU backends, coarse levels; the shelf's strain rate; libCEED versus native;
+  matrix-free multigrid. Not run on a GPU yet (nothing new for a GPU: one more number
+  in the context).
+
+What to know before using it:
+
+- **The water drag is not small on a shelf.** Strain rate of the test's shelf (40 km
+  long, about 2000 m/year) relative to Weertman's, at the grounding line and at the
+  front: 0.96 and 0.99 with 0.009 Pa a/m; 0.73 and 0.95 with 0.09 (GLIDE's default,
+  `1e-5` in its units); 0.16 and 0.77 with 0.9 (its Greenland examples). GLIDE applies
+  it everywhere; applying it only where there is no ice would avoid this, at the price
+  of a field instead of a number.
+- **Multigrid: coarse operators computed on coarse grids lose on a shelf.** The disc,
+  KSP iterations of 8 Newton steps at 64, 128 and 256 nodes per side: Galerkin 57, 74,
+  74; rediscretized or matrix-free 83, 104, 129. Without the shelf (front at the
+  grounding line, 128): 49. Not investigated; the averaged inputs at the front are the
+  first suspect, as at the land margin (section 7.8), which the spring fixed.
+- Velocities at open-water nodes mean nothing: only the water drag acts there, a mass
+  matrix, and the values oscillate from node to node. They do not affect the ice.
+- No sub-grid grounding line position beyond the linear interpolation of the yield
+  stress, no buttressing test, no comparison to PISM's SSA on a marine problem.
+
+### 7.11 Not done
+
+- Dirichlet boundaries, real geometries.
 - A comparison of `-ssa` to PISM's SSAFEM on the same problem.
 - A comparison to GLIDE's output.
 

@@ -42,6 +42,8 @@ MolhoContext molho_physics(const Config &config, double H_reg, double spring_str
   // thin ice: see molho-common.h
   result.H_reg2 = H_reg * H_reg;
   result.spring = 0.0;
+  // set by the driver (-water_drag)
+  result.water_drag = 0.0;
   if (H_reg > 0.0) {
     // the viscosity at a fixed strain rate, divided by the ice hardness
     CeedScalar eta = 0.0, deta = 0.0;
@@ -240,6 +242,19 @@ bool molho_rock_clip(double scale, const double surface[4], const double thickne
   return result;
 }
 
+void molho_flotation(double r, double sea_level, double p_exponent, MolhoParameters &p) {
+  const double H = p.thickness, depth = sea_level - p.bed;
+
+  p.surface = std::max(p.bed + H, sea_level + (1.0 - r) * H);
+
+  // The thickness is limited from below here, so that bare ground at the water line
+  // counts as grounded (GLIDE's FLOTATION_H_MIN).
+  const double H_f = std::max(H, 1e-3), xi = std::min(std::max((r * H_f - depth) / (r * H_f), 0.0), 1.0);
+
+  // xi^p; zero for xi = 0 whatever p is (pow(0, 0) is 1)
+  p.tauc *= (xi > 0.0) ? std::pow(xi, p_exponent) : 0.0;
+}
+
 /*!
  * Set input fields at all nodes (ghosts included) and the vectors describing prescribed
  * degrees of freedom.
@@ -256,12 +271,30 @@ PetscErrorCode molho_init_parameters(MolhoApp *app) {
   PetscReal minima[2] = { PETSC_MAX_REAL, PETSC_MAX_REAL }, global_minima[2] = { 0.0, 0.0 };
   PetscReal maxima[2] = { 0.0, 0.0 }, global_maxima[2] = { 0.0, 0.0 }; // thickness, hardness
   PetscInt  ice_free = 0, global_ice_free = 0, clipped = 0, global_clipped = 0;
+  // owned nodes: floating ice, open water, grounded ice with a reduced yield stress, and
+  // nodes that nothing holds without the water drag (no ice and no yield stress)
+  PetscInt     marine[4] = { 0, 0, 0, 0 }, global_marine[4] = { 0, 0, 0, 0 };
+  const double r         = c.rho_ice / c.rho_water;
   {
     MolhoParameters **P;
     PetscCall(DMDAVecGetArray(app->da_p, app->P_local, &P));
     for (PetscInt j = info.gys; j < info.gys + info.gym; j++) {
       for (PetscInt i = info.gxs; i < info.gxs + info.gxm; i++) {
         app->problem->parameters(c.x_min + i * c.dx, c.y_min + j * c.dy, P[j][i]);
+        const bool owned = (i >= info.xs and i < info.xs + info.xm and j >= info.ys and j < info.ys + info.ym);
+        if (app->marine) {
+          const double tauc = P[j][i].tauc, H = P[j][i].thickness;
+          const bool   afloat = (r * H < app->sea_level - P[j][i].bed);
+          molho_flotation(r, app->sea_level, app->flotation_p, P[j][i]);
+          if (owned) {
+            marine[0] += (afloat and H > 0.0) ? 1 : 0;
+            marine[1] += (afloat and H <= 0.0) ? 1 : 0;
+            marine[2] += (not afloat and H > 0.0 and P[j][i].tauc < tauc) ? 1 : 0;
+          }
+        }
+        if (owned and P[j][i].thickness <= 0.0 and P[j][i].tauc <= 0.0) {
+          marine[3] += 1;
+        }
         {
           CeedScalar D = 0.0, sigma = 0.0;
           molho_thin_ice(&app->physics, P[j][i].thickness, P[j][i].hardness, &D, &sigma);
@@ -307,6 +340,16 @@ PetscErrorCode molho_init_parameters(MolhoApp *app) {
   PetscCallMPI(MPI_Allreduce(minima, global_minima, 2, MPIU_REAL, MPIU_MIN, app->comm));
   PetscCallMPI(MPI_Allreduce(maxima, global_maxima, 2, MPIU_REAL, MPIU_MAX, app->comm));
   PetscCallMPI(MPI_Allreduce(&ice_free, &global_ice_free, 1, MPIU_INT, MPI_SUM, app->comm));
+  PetscCallMPI(MPI_Allreduce(marine, global_marine, 4, MPIU_INT, MPI_SUM, app->comm));
+
+  if (app->marine) {
+    PetscCall(PetscPrintf(app->comm,
+                          "sea level %g m: %" PetscInt_FMT " nodes with floating ice, %" PetscInt_FMT
+                          " with open water, %" PetscInt_FMT " with grounded ice and a reduced yield stress "
+                          "(-flotation_p %g); water drag %g Pa a/m\n",
+                          app->sea_level, global_marine[0], global_marine[1], global_marine[2], app->flotation_p,
+                          (double)(app->physics.water_drag / seconds_per_year)));
+  }
 
   if (app->physics.H_reg2 > 0.0) {
     // Thin-ice regularization: the equations are used on the whole grid. Where there is
@@ -314,9 +357,10 @@ PetscErrorCode molho_init_parameters(MolhoApp *app) {
     // it has to be there.
     PetscCheck(global_minima[0] >= 0.0, app->comm, PETSC_ERR_ARG_OUTOFRANGE,
                "ice thickness cannot be negative (the minimum is %g m)", (double)global_minima[0]);
-    PetscCheck(global_ice_free == 0 or global_minima[1] > 0.0, app->comm, PETSC_ERR_ARG_OUTOFRANGE,
-               "with ice-free nodes the basal yield stress has to be positive everywhere (the minimum is %g Pa)",
-               (double)global_minima[1]);
+    PetscCheck(global_marine[3] == 0 or app->physics.water_drag > 0.0, app->comm, PETSC_ERR_ARG_OUTOFRANGE,
+               "%" PetscInt_FMT " ice-free nodes have no basal yield stress (open water?): nothing holds the "
+               "velocity there. Set -water_drag (Pa a/m; GLIDE's default corresponds to 0.09)",
+               global_marine[3]);
     PetscCall(PetscPrintf(app->comm, "thin-ice regularization: H_reg = %g m, %" PetscInt_FMT " ice-free nodes\n",
                           (double)std::sqrt(app->physics.H_reg2), global_ice_free));
   } else {

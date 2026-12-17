@@ -7,6 +7,7 @@
   run_test.py [common options] block_sizes OPTIONS_FILE [-- solver options]
   run_test.py [common options] matrix_free OPTIONS_FILE [-- solver options]
   run_test.py [common options] rock OPTIONS_FILE [-- solver options]
+  run_test.py [common options] shelf OPTIONS_FILE [-- solver options]
 
 pair:  run a case with "-assembly native" and "-assembly ceed" using the same solver
        options. Solutions have to agree and iteration counts have to be the same.
@@ -43,6 +44,14 @@ rock:  "rock cannot push ice". The options file describes a dome with a nunatak 
        (-rock_clip -1) the two solutions have to differ (or this test cannot see the
        problem).
 
+shelf: an unconfined ice shelf of uniform thickness (-problem marine, the strip; the
+       grid and the positions of the grounding line and of the calving front are read
+       from the options file). Between the grounding line and the front the strain rate
+       has to be the one of Weertman's formula, which the solver prints. This checks the
+       surface elevation of floating ice, the force on the calving front (which comes
+       from the driving stress of the element at the front) and that floating ice has
+       no basal drag. The water drag changes the strain rate: use a small one.
+
 Needs NumPy only.
 """
 
@@ -61,6 +70,8 @@ from compare import read_petsc_vec  # noqa: E402
 
 # tight tolerances: we compare solutions of the discrete problem, so it has to be solved
 # "exactly"
+SECONDS_PER_YEAR = 3.15569259747e7
+
 TIGHT = ["-molho_snes_rtol", "1e-10", "-molho_snes_stol", "0", "-molho_snes_atol", "1e-30",
          "-molho_snes_max_it", "300"]
 
@@ -76,6 +87,8 @@ class Result:
 
         m = re.search(r"errors \(max norm\): depth-averaged: (\S+) m/s, deformational: (\S+) m/s", stdout)
         self.errors = None if m is None else (float(m.group(1)), float(m.group(2)))
+
+        self.stdout = stdout
 
         # natural ordering: (My, Mx, 4); the shape does not matter here
         self.solution = read_petsc_vec(solution)
@@ -235,6 +248,43 @@ def rock(args, options):
     return ok
 
 
+def shelf(args, options):
+    o = read_options(args.options_file)
+    Mx, My, dx = int(o["-Mx"]), int(o["-My"]), float(o["-dx"])
+    # nodes of the grounding line and of the front (the center is at the node Mx / 2)
+    i_g = Mx // 2 + int(round(float(o["-marine_grounding_line"]) / dx))
+    i_f = Mx // 2 + int(round(float(o["-marine_front"]) / dx))
+
+    r = run(args, options)
+    ok = check(r.reason.startswith("CONVERGED"), "solver: {}".format(r.reason))
+
+    m = re.search(r"unconfined ice shelf: strain rate (\S+) 1/year", r.stdout)
+    ok &= check(m is not None, "the solver reports the strain rate of an unconfined ice shelf")
+    if m is None:
+        return False
+    exact = float(m.group(1)) / SECONDS_PER_YEAR
+
+    U = r.solution.reshape(My, Mx, 4)
+    u, v = U[:, :, 0], U[:, :, 1]
+
+    ok &= check(i_f - i_g >= 4, "the shelf has {} elements (at least 4)".format(i_f - i_g))
+
+    # all rows, both shelves (the one to the left of the center is the mirror image)
+    right = np.diff(u[:, i_g:i_f + 1], axis=1) / dx
+    left = np.diff(u[:, Mx - i_f:Mx - i_g + 1], axis=1) / dx
+    d = max(np.abs(right / exact - 1).max(), np.abs(left / exact - 1).max())
+    ok &= check(d <= args.tolerance,
+                "strain rate of the shelf: exact {:.6e} 1/year, max relative difference {:.3e} (tolerance {:.1e})".format(
+                    exact * SECONDS_PER_YEAR, d, args.tolerance))
+
+    d = np.abs(v).max() / np.abs(u).max()
+    ok &= check(d <= 1e-9, "max |v| / max |u| = {:.3e} (has to be below 1e-9)".format(d))
+
+    speed = np.abs(u[:, i_f]).min() * SECONDS_PER_YEAR
+    ok &= check(speed > 10, "speed at the front: {:.1f} m/year (more than 10)".format(speed))
+    return ok
+
+
 def rate(args, options):
     grid = read_options(args.options_file)
     Mx, My, dx, dy = int(grid["-Mx"]), int(grid["-My"]), float(grid["-dx"]), float(grid["-dy"])
@@ -283,11 +333,11 @@ if __name__ == "__main__":
     parser.add_argument("--galerkin-ksp-slack", type=int, default=-1,
                         help="matrix_free: also compare KSP iteration counts to multigrid with Galerkin coarse "
                         "operators, allowing this many more (default: no comparison)")
-    parser.add_argument("command", choices=["pair", "rate", "smoothers", "block_sizes", "matrix_free", "rock"])
+    parser.add_argument("command", choices=["pair", "rate", "smoothers", "block_sizes", "matrix_free", "rock", "shelf"])
     parser.add_argument("options_file")
     args = parser.parse_args(argv)
 
     commands = {"pair": pair, "rate": rate, "smoothers": smoothers, "block_sizes": block_sizes,
-                "matrix_free": matrix_free, "rock": rock}
+                "matrix_free": matrix_free, "rock": rock, "shelf": shelf}
     success = commands[args.command](args, options)
     sys.exit(0 if success else 1)

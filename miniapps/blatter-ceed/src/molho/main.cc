@@ -47,6 +47,14 @@ static const char help[] =
     "  -H_reg_strain_rate <value>  the strain rate (1/year) used to compute the viscosity of\n"
     "                      the \"spring\" that holds the deformational velocity where ice is\n"
     "                      thinner than H_reg (default: 1e-3)\n"
+    "  -sea_level <value>  sea level elevation, m: ice floats where it is thin enough, ice-free\n"
+    "                      ground below it is open water (default: no ocean; problems with\n"
+    "                      an ocean use 0)\n"
+    "  -flotation_p <value>  the basal yield stress is multiplied by xi^p, where xi is the\n"
+    "                      effective pressure of a bed connected to the ocean over the weight\n"
+    "                      of the ice (default: 1; 0: no reduction under grounded ice)\n"
+    "  -water_drag <value> a linear drag added to the basal resistance everywhere, Pa a/m\n"
+    "                      (default: 0; needed with open water; GLIDE's default is 0.09)\n"
     "  -rock_clip <value>  \"rock cannot push ice\": where the base of the ice (or bare rock) at\n"
     "                      a node is above the ice surface at a neighbor, the part above does\n"
     "                      not count in the driving stress; the value is the width of the\n"
@@ -510,6 +518,8 @@ PetscErrorCode run(PetscBool *success) {
   PetscBool matrix_free = PETSC_FALSE, picard = PETSC_FALSE, ssa = PETSC_FALSE, verify = PETSC_FALSE,
             verify_only = PETSC_FALSE, save = PETSC_FALSE, mg_matrix_free = PETSC_FALSE, probe_blocks = PETSC_TRUE;
   PetscReal verify_tolerance = 1e-10, max_error = 0.0, H_reg = 0.0, spring_strain_rate = 1e-3, rock_clip = 20.0;
+  PetscReal sea_level = 0.0, flotation_p = 1.0, water_drag = 0.0;
+  PetscBool sea_level_set = PETSC_FALSE;
   PetscInt  n_verify_levels = 1, n_solves = 1;
   char      coarse_inputs[64] = "average";
 
@@ -535,6 +545,9 @@ PetscErrorCode run(PetscBool *success) {
   PetscCall(PetscOptionsGetReal(NULL, NULL, "-H_reg", &H_reg, NULL));
   PetscCall(PetscOptionsGetReal(NULL, NULL, "-H_reg_strain_rate", &spring_strain_rate, NULL));
   PetscCall(PetscOptionsGetReal(NULL, NULL, "-rock_clip", &rock_clip, NULL));
+  PetscCall(PetscOptionsGetReal(NULL, NULL, "-sea_level", &sea_level, &sea_level_set));
+  PetscCall(PetscOptionsGetReal(NULL, NULL, "-flotation_p", &flotation_p, NULL));
+  PetscCall(PetscOptionsGetReal(NULL, NULL, "-water_drag", &water_drag, NULL));
 
   if (verify_only) {
     verify = PETSC_TRUE;
@@ -553,7 +566,13 @@ PetscErrorCode run(PetscBool *success) {
   PetscCheck(H_reg == 0.0 or spring_strain_rate > 0.0 or app.config.viscosity_eps > 0.0, app.comm,
              PETSC_ERR_ARG_WRONG, "-H_reg needs a positive -H_reg_strain_rate or a positive -viscosity_eps");
 
-  app.physics        = molho_physics(app.config, H_reg, spring_strain_rate / seconds_per_year);
+  PetscCheck(water_drag >= 0.0 and flotation_p >= 0.0, app.comm, PETSC_ERR_ARG_OUTOFRANGE,
+             "-water_drag and -flotation_p cannot be negative");
+
+  app.physics            = molho_physics(app.config, H_reg, spring_strain_rate / seconds_per_year);
+  app.physics.water_drag = water_drag * seconds_per_year; // Pa s / m
+  app.sea_level          = sea_level;
+  app.flotation_p        = flotation_p;
   app.rock_clip      = rock_clip;
   app.use_picard     = (picard == PETSC_TRUE);
   app.ssa            = (ssa == PETSC_TRUE);
@@ -566,6 +585,8 @@ PetscErrorCode run(PetscBool *success) {
   } catch (std::exception &e) {
     SETERRQ(app.comm, PETSC_ERR_ARG_WRONG, "%s", e.what());
   }
+
+  app.marine = (sea_level_set == PETSC_TRUE or app.problem->marine);
 
   PetscCall(PetscPrintf(app.comm, "MOLHO mini-app: %s, %s assembly%s\n", app.problem->name().c_str(), assembly,
                         app.ssa ? ", SSA (no deformational velocity)" : ""));

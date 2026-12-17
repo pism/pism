@@ -30,7 +30,7 @@ See [PORTING_NOTES.md](PORTING_NOTES.md) for what was learned and what a port of
 ```bash
 cmake -S . -B build
 cmake --build build -j
-ctest --test-dir build -j 6            # all 612 tests: about 2 minutes on a 12-core laptop
+ctest --test-dir build -j 6            # all 634 tests: about 2 minutes on a 12-core laptop
 ctest --test-dir build -j 6 -LE long   # skip solves of 3D problems
 ctest --test-dir build -j 6 -R molho   # the MOLHO solver only (108 tests, 15 seconds)
 ```
@@ -300,9 +300,12 @@ python scripts/molho-vs-blatter.py build --np 4
 
 | Option | Meaning |
 |---|---|
-| `-problem` | `ismip_hom_a` ... `ismip_hom_d`, `slab` (an inclined slab; exact solution), `manufactured` (a manufactured solution; periodic), `dome` (a dome on ice-free ground: an ice margin; not periodic; needs `-H_reg`) |
+| `-problem` | `ismip_hom_a` ... `ismip_hom_d`, `slab` (an inclined slab; exact solution), `manufactured` (a manufactured solution; periodic), `dome` (a dome on ice-free ground: an ice margin; not periodic; needs `-H_reg`), `marine` (grounded ice, a grounding line, an ice shelf, a calving front and open water; periodic; needs `-H_reg` and `-water_drag`) |
 | `-H_reg` | thin-ice regularization, m (default: 0, none). With it the equations are used on the whole grid and the ice thickness can be zero: `1/H^2` becomes `1/(H^2 + H_reg^2)` and a "spring" holds the deformational velocity where ice is thinner than `H_reg`. This is how ice margins are handled (GLIDE's approach; GLIDE uses 10 to 25 m). It slows down thicker ice a little: with 25 m by 0.5% where the ice is 2 km thick |
 | `-H_reg_strain_rate` | the strain rate (1/year) at which the viscosity of that spring is computed (default: `1e-3`, GLIDE's value; `0` uses the viscosity regularization `-viscosity_eps`, which is far too stiff with PISM's default) |
+| `-sea_level` | sea level elevation, m: ice floats where it is thin enough and ice-free ground below it is open water (default: no ocean; `-problem marine` uses 0). The surface elevation and the basal yield stress at nodes are adjusted, see section 7.10 of the notes; the calving front needs no boundary condition |
+| `-flotation_p` | the basal yield stress is multiplied by `xi^p`, `xi` being the effective pressure of a bed connected to the ocean over the weight of the ice (default: `1`; `0`: no reduction under grounded ice) |
+| `-water_drag` | a linear drag added to the basal resistance everywhere, Pa a/m (default: `0`). Needed with open water; GLIDE's default corresponds to `0.09`, which slows down a fast ice shelf noticeably (section 7.10) |
 | `-rock_clip` | "rock cannot push ice": where the base of the ice (or bare rock) at a node is above the ice surface at a neighbor, the part above does not count in the driving stress. The value is the width of the transition, m (default: `20`, GLIDE's value; negative: no clip). Changes nothing elsewhere (section 7.9 of the notes) |
 | `-assembly`, `-ceed`, `-jacobian_mf`, `-picard`, `-verify`, `-verify_only` | as for `blatter` |
 | `-ssa` | set the deformational velocity to zero: the SSA |
@@ -318,16 +321,18 @@ python scripts/molho-vs-blatter.py build --np 4
 | `-slab_slope`, `-slab_thickness`, `-slab_beta` | the slab: surface slope (degrees), thickness (m), basal resistance (Pa a/m) |
 | `-dome_shape`, `-dome_radius`, `-dome_thickness`, `-dome_beta` | the dome: `bueler` (default: the SIA steady state, a cliff at the margin) or `parabola` (thickness goes to zero linearly); radius (m; default: 3/8 of the domain), thickness at the center (m), basal resistance (Pa a/m), which also covers the ice-free ground |
 | `-dome_nunatak_height`, `-dome_nunatak_radius`, `-dome_nunatak_position`, `-dome_nunatak_ice`, `-dome_nunatak_flush` | a pillar of rock in the dome: the elevation of its top (m; default: 0, none), its radius (m; default: 1/8 of the dome's), the distance of its center from the dome's (a fraction of the dome's radius; default: 0.5), the thickness of ice on it (m; default: 0); with `-dome_nunatak_flush` the rock is at the surface of the dome instead (`tests/molho/nunatak.opts`) |
+| `-marine_shape`, `-marine_thickness`, `-marine_grounding_line`, `-marine_front`, `-marine_bed`, `-marine_beta` | the marine ice sheet: `strip` (default; nothing depends on `y`) or `disc`; ice thickness (m); distances of the grounding line and of the calving front from the center (m); bed elevation at the center (m); basal resistance (Pa a/m) (`tests/molho/marine.opts`) |
 
 Limits:
 
 - Rock that stands above the ice (nunataks, valley walls) is handled by `-rock_clip`
   (section 7.9 of the notes), tested with one pillar of rock in the dome only.
-- Ice margins on land only, and only with `-H_reg` (section 7.8 of the notes): the
-  equations are solved on the whole grid, ice-free ground included, so the set of
-  elements never changes and the bed has to resist sliding everywhere (a positive yield
-  stress). No floating ice, no calving fronts (no water pressure), no Dirichlet
-  boundaries. At the edge of a domain that is not periodic membrane stresses are zero, so
+- Ice margins only with `-H_reg` (section 7.8 of the notes): the equations are solved on
+  the whole grid, ice-free ground and open water included, so the set of elements never
+  changes and something has to resist sliding everywhere (a positive yield stress or
+  `-water_drag`). Floating ice and calving fronts: `-sea_level`, section 7.10, tested
+  with one idealized geometry; multigrid with operators computed on coarse grids needs
+  more iterations on an ice shelf than Galerkin. No Dirichlet boundaries. At the edge of a domain that is not periodic membrane stresses are zero, so
   the ice should not reach it.
 - A frozen bed is approximated: the basal velocity is the difference of two unknowns, so a
   basal resistance of `1e16` Pa a/m (ISMIP-HOM A and B as set up by PISM) puts round-off

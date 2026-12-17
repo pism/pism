@@ -58,6 +58,9 @@ public:
   virtual std::string name() const = 0;
 
   bool x_periodic = true, y_periodic = true;
+  //! true if this problem has floating ice or open water: molho_flotation() is used with
+  //! the sea level at zero even without -sea_level
+  bool marine = false;
   //! true if exact() is implemented
   bool has_exact = false;
   //! true if source() is implemented
@@ -134,6 +137,14 @@ struct MolhoApp {
   //! "Rock cannot push ice": the width (m) of the transition of the clip of the driving
   //! stress, see molho_rock_clip() (-rock_clip; negative: no clip)
   double rock_clip = 20.0;
+
+  //! Floating ice and open water: use molho_flotation() (-sea_level, or a problem that
+  //! asks for it)
+  bool marine = false;
+  //! sea level elevation, m (-sea_level)
+  double sea_level = 0.0;
+  //! the basal yield stress is multiplied by (flotation fraction)^p (-flotation_p)
+  double flotation_p = 1.0;
 
   //! Use the Picard linearization instead of Newton
   bool use_picard = false;
@@ -215,6 +226,34 @@ MolhoContext molho_physics(const Config &config, double H_reg, double spring_str
  */
 bool molho_rock_clip(double scale, const double surface[4], const double thickness[4], const int i_offset[4],
                      const int j_offset[4], double cx[4], double cy[4]);
+
+/*!
+ * Floating ice and open water: adjust the inputs at a node. This is GLIDE's treatment
+ * (its README, "Grounded and floating ice"; glide/cuda/common.cu).
+ *
+ * `p.bed` is the elevation of the bedrock (or sea floor) and `p.thickness` the ice
+ * thickness. With r = rho_ice / rho_water and the water depth d = sea level - bed
+ * everything follows from the "flotation excess" z = r H - d: the ice is grounded if
+ * z > 0 and afloat if z < 0.
+ *
+ * - `p.surface` becomes max(bed + H, sea level + (1 - r) H): the surface of grounded
+ *   ice, of floating ice and (H = 0) of bare ground or open water. The two are equal at
+ *   flotation. (GLIDE blends them with a logistic function of z because it
+ *   differentiates with respect to H; the thickness is an input here.)
+ * - `p.tauc` is multiplied by xi^p, where xi = z / (r H) limited to [0, 1] is the
+ *   "flotation fraction" (the effective pressure N = rho_w g z over the weight of the
+ *   ice): 1 on land above sea level, 0 for floating ice and open water, in between
+ *   under grounded ice below sea level. p = 1 assumes that the bed is connected to the
+ *   ocean everywhere; p -> 0 confines the reduction to the grounding line (p = 0: xi^p
+ *   is 1 for grounded ice, 0 otherwise).
+ *
+ * After this `p.bed` is still the bedrock: the base of the ice is surface - thickness.
+ *
+ * Nodal values are interpolated, so in the element containing the grounding line the
+ * yield stress goes to zero linearly. Coarse grids of multigrid get these fields by
+ * averaging, like GLIDE, which restricts its flags instead of recomputing them.
+ */
+void molho_flotation(double rho_ice_over_rho_water, double sea_level, double p_exponent, MolhoParameters &p);
 
 /* grid.cc */
 PetscErrorCode molho_setup_grid(MolhoApp *app, const char *prefix);

@@ -512,6 +512,114 @@ private:
   bool        m_nunatak_flush;
 };
 
+/*!
+ * A marine ice sheet: a slab of ice of uniform thickness H on a bed that slopes down
+ * from the center of the domain, so that the ice is grounded in the middle and afloat
+ * beyond the grounding line; it ends at a cliff (the calving front) and the rest of the
+ * domain is open water. Periodic in both directions (the ocean wraps around), so it
+ * needs the thin-ice regularization (-H_reg) and the water drag (-water_drag).
+ *
+ * With d the distance from the center, the bed is at
+ *
+ *   b(d) = b_0 - (b_0 + r H) d / d_g,  r = rho_ice / rho_water,
+ *
+ * so that the ice is at flotation at d = d_g (sea level 0).
+ *
+ * Shapes: `strip` (d = |x - x_c|: nothing depends on y) and `disc` (d is the distance
+ * from the center: a grounding line and a calving front that are not aligned with the
+ * grid).
+ *
+ * The strip has an exact result. An ice shelf of uniform thickness has a level surface,
+ * so without the water drag the membrane stress in it is the force on the calving
+ * front, 2 B H |u_x|^(1/n) = rho g (1 - r) H^2 / 2, i.e. the strain rate is
+ *
+ *   u_x = (rho g (1 - r) H / (4 B))^n
+ *
+ * everywhere between the grounding line and the front (Weertman's formula for an
+ * unconfined ice shelf), whatever the grounded ice does. The deformational velocity is
+ * zero there. The discrete solution has this property, too, because Q1 functions
+ * contain linear velocity fields and the force on the front is integrated exactly.
+ * name() reports the number.
+ *
+ * Options: -marine_shape (strip, disc), -marine_thickness (m), -marine_grounding_line and
+ * -marine_front (d_g and the distance of the front from the center, m; defaults: 5/16
+ * and 7/16 of the smaller side of the domain), -marine_bed (b_0, m), -marine_beta (Pa a/m).
+ */
+class MolhoMarine : public MolhoProblem {
+public:
+  MolhoMarine(const Config &config, const MolhoContext &physics) : m_config(config) {
+    marine = true;
+
+    m_Lx = config.Mx * config.dx;
+    m_Ly = config.My * config.dy;
+    m_xc = config.x_min + 0.5 * m_Lx;
+    m_yc = config.y_min + 0.5 * m_Ly;
+
+    char shape[64] = "strip";
+    PetscOptionsGetString(NULL, NULL, "-marine_shape", shape, sizeof(shape), NULL);
+    m_shape = shape;
+    if (m_shape != "strip" and m_shape != "disc") {
+      throw std::runtime_error("invalid -marine_shape " + m_shape + " (expected strip or disc)");
+    }
+
+    const double L = (m_shape == "strip") ? m_Lx : std::min(m_Lx, m_Ly);
+    PetscReal    H = 300.0, grounding_line = 0.3125 * L, front = 0.4375 * L, bed = 100.0, beta = 1000.0;
+    PetscOptionsGetReal(NULL, NULL, "-marine_thickness", &H, NULL);
+    PetscOptionsGetReal(NULL, NULL, "-marine_grounding_line", &grounding_line, NULL);
+    PetscOptionsGetReal(NULL, NULL, "-marine_front", &front, NULL);
+    PetscOptionsGetReal(NULL, NULL, "-marine_bed", &bed, NULL);
+    PetscOptionsGetReal(NULL, NULL, "-marine_beta", &beta, NULL);
+
+    if (not(H > 0.0 and grounding_line > 0.0 and front >= grounding_line and front < 0.5 * L)) {
+      throw std::runtime_error("marine: need a positive thickness and 0 < grounding line <= front < half of the domain");
+    }
+
+    m_H     = H;
+    m_dg    = grounding_line;
+    m_front = front;
+    m_b0    = bed;
+    m_r     = config.rho_ice / config.rho_water;
+    m_beta  = beta * seconds_per_year; // Pa s / m
+    m_tauc  = m_beta * physics.physics.sliding_u_threshold;
+  }
+
+  std::string name() const {
+    const double n      = m_config.glen_n,
+                 stress = m_config.rho_ice * m_config.g * (1.0 - m_r) * m_H / (4.0 * m_config.hardness());
+    char         rate[64];
+    snprintf(rate, sizeof(rate), "%1.10e", std::pow(stress, n) * seconds_per_year);
+
+    std::ostringstream result;
+    result << "marine ice sheet (" << m_shape << "), thickness " << m_H << " m, grounding line at " << m_dg / 1e3
+           << " km, calving front at " << m_front / 1e3 << " km from the center; unconfined ice shelf: strain rate "
+           << rate << " 1/year";
+    return result.str();
+  }
+
+  void parameters(double x, double y, MolhoParameters &p) const {
+    const double d = distance(x, y);
+
+    p.bed       = m_b0 - (m_b0 + m_r * m_H) * d / m_dg;
+    // half a millimeter: a front that is meant to be at a node is at that node
+    p.thickness = (d <= m_front + 5e-4) ? m_H : 0.0;
+    // replaced by molho_flotation()
+    p.surface  = p.bed + p.thickness;
+    p.tauc     = m_tauc;
+    p.hardness = m_config.hardness();
+  }
+
+private:
+  //! distance from the center of the nearest periodic image
+  double distance(double x, double y) const {
+    const double X = std::remainder(x - m_xc, m_Lx), Y = std::remainder(y - m_yc, m_Ly);
+    return (m_shape == "strip") ? std::fabs(X) : std::hypot(X, Y);
+  }
+
+  Config      m_config;
+  std::string m_shape;
+  double      m_Lx, m_Ly, m_xc, m_yc, m_H, m_dg, m_front, m_b0, m_r, m_beta, m_tauc;
+};
+
 } // end of the anonymous namespace
 
 std::unique_ptr<MolhoProblem> molho_create_problem(const std::string &name, const Config &config,
@@ -528,5 +636,9 @@ std::unique_ptr<MolhoProblem> molho_create_problem(const std::string &name, cons
   if (name == "dome") {
     return std::unique_ptr<MolhoProblem>(new MolhoDome(config, physics, ssa));
   }
-  throw std::runtime_error("unknown problem '" + name + "' (expected ismip_hom_{a,b,c,d}, slab, manufactured or dome)");
+  if (name == "marine") {
+    return std::unique_ptr<MolhoProblem>(new MolhoMarine(config, physics));
+  }
+  throw std::runtime_error("unknown problem '" + name +
+                           "' (expected ismip_hom_{a,b,c,d}, slab, manufactured, dome or marine)");
 }

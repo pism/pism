@@ -1,0 +1,15 @@
+-problem marine
+-Mx 64
+-My 8
+-dx 5000
+-dy 5000
+-marine_thickness 300
+-marine_grounding_line 100000
+-marine_front 140000
+-marine_beta 1e3
+-water_drag 0.09
+-H_reg 25
+-H_min 0.0
+-sliding_law pseudo_plastic
+-sliding_q 1.0
+-sliding_u_threshold 3.168876464081849e-06

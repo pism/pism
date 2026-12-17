@@ -85,6 +85,16 @@
  * e_0 = 0 with its eps (1e-6, the square of 1e-3 1/year). PISM's eps is 1e-12 1/year^2,
  * the viscosity at zero strain rate is 100 times larger, and that spring slows down ice
  * 2.5 km thick by a quarter (H_reg = 25 m). Hence e_0: 1e-3 1/year by default.
+ *
+ * Floating ice and open water, following GLIDE, need nothing new in the equations except
+ * for the "water drag": a small linear drag added to the basal resistance everywhere,
+ * beta + beta_w, which is all that holds the velocity where there is no ice and no bed
+ * to slide on. The rest is in the inputs (molho_flotation() in molho.hh): the surface
+ * elevation of floating ice and of open water, and a basal yield stress that goes to
+ * zero at the grounding line. The pressure of the water on a calving front needs no
+ * boundary term: with the surface elevation of open water equal to the sea level the
+ * driving stress of the element at the front, integrated, is the force
+ * rho g (1 - rho / rho_w) H^2 / 2 of the usual boundary condition.
  */
 
 #ifndef BLATTER_QFUNCTIONS_MOLHO_COMMON_H
@@ -99,7 +109,17 @@ typedef struct {
   CeedScalar     kappa2;  /* c S_1 / 4 */
   CeedScalar     H_reg2;  /* thin ice: H_reg^2 */
   CeedScalar     spring;  /* thin ice: eta_0 / B (zero if H_reg is zero) */
+  CeedScalar     water_drag; /* linear drag added to the basal resistance, Pa s / m */
 } MolhoContext;
+
+/* Basal resistance beta (tau_b = beta U_b) and its derivative with respect to |U_b|^2 / 2
+ * (see blatter_sliding()): the sliding law plus the water drag.
+ */
+CEED_QFUNCTION_HELPER void molho_sliding(const MolhoContext *ctx, CeedScalar tauc, CeedScalar ub, CeedScalar vb, CeedScalar *beta,
+                                         CeedScalar *dbeta) {
+  blatter_sliding(&ctx->physics, tauc, ub, vb, beta, dbeta);
+  *beta += ctx->water_drag;
+}
 
 /* Thin ice: D = 1 / (H^2 + H_reg^2) and the spring coefficient sigma (at a node).
  *
@@ -144,7 +164,7 @@ CEED_QFUNCTION_HELPER void molho_residual(const MolhoContext *ctx, const CeedSca
   CeedScalar       eta, deta, beta, dbeta;
 
   blatter_viscosity(&ctx->physics, B, molho_E2(ctx, q, G, D), &eta, &deta);
-  blatter_sliding(&ctx->physics, tauc, ub, vb, &beta, &dbeta);
+  molho_sliding(ctx, tauc, ub, vb, &beta, &dbeta);
 
   const CeedScalar eH = eta * H, k1eH = ctx->kappa1 * eta * H, shear = 4.0 * ctx->kappa2 * (eta * H * D + sigma);
 
@@ -176,7 +196,7 @@ CEED_QFUNCTION_HELPER void molho_jacobian(const MolhoContext *ctx, const CeedSca
   CeedScalar       eta, deta, beta, dbeta;
 
   blatter_viscosity(&ctx->physics, B, molho_E2(ctx, q, G, D), &eta, &deta);
-  blatter_sliding(&ctx->physics, tauc, ub, vb, &beta, &dbeta);
+  molho_sliding(ctx, tauc, ub, vb, &beta, &dbeta);
 
   /* variations of E^2 and of the viscosity */
   const CeedScalar dE2 = (molho_dM(G[0][0], G[0][1], G[1][0], G[1][1], dG[0][0], dG[0][1], dG[1][0], dG[1][1]) +
