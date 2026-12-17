@@ -966,6 +966,38 @@ protected:
 };
 
 /*!
+ * Same as BMBSplit, but in Gt/year instead of kg/(m^2 year)
+ */
+class BMBSplitGt : public BMBSplit {
+public:
+  BMBSplitGt(const IceModel *m, AreaType flag)
+    : BMBSplit(m, flag) {
+    std::string prefix = "tendency_of_ice_mass_due_to_basal_mass_flux",
+                name   = prefix + (m_kind == GROUNDED ? "_grounded" : "_floating");
+
+    m_vars[0]
+      .set_name(name)
+      .standard_name("tendency_of_land_ice_mass_due_to_basal_mass_balance")
+      .units("kg second^-1")
+      .output_units("Gt year^-1")
+      .set_number("_FillValue", fill_value());
+  }
+private:
+  std::shared_ptr<array::Array> compute_impl(const Geometry &geometry) const {
+
+    // compute basal mass balance flux in [kg / (m^2 second)]
+    auto result = array::cast<array::Scalar>(BMBSplit::compute_impl(geometry));
+
+    // convert to kg / second:
+    //
+    // kg / (m^2 second) * m^2 = kg / second
+    result->scale(m_grid->cell_area());
+
+    return result;
+  }
+};
+
+/*!
  * ISMIP7 versions of "basal_mass_flux_grounded" and "basal_mass_flux_floating"
  */
 class BMBSplitISMIP7 : public BMBSplit {
@@ -5115,6 +5147,10 @@ std::map<std::string, Diagnostic::Ptr> IceModel::allocate_spatial_diagnostics() 
     { "tendency_of_ice_mass_due_to_calving", f(new CalvingFlux(this, MASS)) },
     { "tendency_of_ice_mass_due_to_frontal_melt", f(new FrontalMeltFlux(this, MASS)) },
     { "tendency_of_ice_mass_due_to_forced_retreat", f(new ForcedRetreatFlux(this, MASS)) },
+
+    // same as basal_mass_flux_{grounded,floating}, but in Gt/year instead of kg/(m^2 year)
+    { "tendency_of_ice_mass_due_to_basal_mass_flux_grounded", f(new BMBSplitGt(this, GROUNDED)) },
+    { "tendency_of_ice_mass_due_to_basal_mass_flux_floating", f(new BMBSplitGt(this, SHELF)) },
 
     // other rates and fluxes
     { "basal_mass_flux_grounded", f(new BMBSplit(this, GROUNDED)) },

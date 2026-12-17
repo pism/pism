@@ -3,6 +3,11 @@
 Changes since v2.3.0
 ====================
 
+- Add two more 2D diagnostics:
+  `tendency_of_ice_mass_due_to_basal_mass_flux_{grounded,floating}`. These are
+  equivalent to `basal_mass_flux_{grounded,floating}`, but in `Gt/year` instead of
+  `kg/(m^2 year)`.
+
 - Fix two latent bugs in FEM code (`src/util/fem/Element.cc`): the `z` component of the
   dot product used to compute derivatives of shape functions, and the sign of `x` and `y`
   components of normals to top and bottom faces of 3D `Q1` elements
