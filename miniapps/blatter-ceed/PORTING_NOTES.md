@@ -37,8 +37,8 @@ On GPUs (`/gpu/cuda/gen` and `/gpu/cuda/ref`, `cuda` vectors, `aijcusparse` matr
 the Blatter suite configured for the two CUDA backends passes (287 tests, including the
 marine case with its 100-point quadrature), with the same operator-level agreement as on
 CPUs. The MOLHO suite passed when it was last run there (92 tests, then the 18 tests of
-multigrid levels, the 23 tests of ice margins and the 12 tests of section 7.9); the 22
-tests of section 7.10 have not run on a GPU.
+multigrid levels, the 23 tests of ice margins, the 12 tests of section 7.9 and the
+marine tests of section 7.10).
 
 The main results:
 
@@ -830,8 +830,7 @@ open water beyond; as a strip and as a disc):
   sensitivity to an abrupt change of the drag, and `p = 1` hides it by construction.
 - 22 tests (`molho.*marine*`, `molho.verify.dome.sea_level`): operators on 1 to 4
   ranks, all CPU backends, coarse levels; the shelf's strain rate; libCEED versus native;
-  matrix-free multigrid. Not run on a GPU yet (nothing new for a GPU: one more number
-  in the context).
+  matrix-free multigrid. The ones the GPU build has pass on chinook (L40S).
 
 What to know before using it:
 
