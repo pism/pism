@@ -1,7 +1,7 @@
 # Drafts of upstream bug reports (nothing here was submitted)
 
-Seven problems found while running the mini-app on GPUs (`PORTING_NOTES.md`, sections
-4.1, 6.4, 6.8 and 7.8). libCEED uses GitHub issues; PETSc uses GitLab issues
+Seven problems found while running the mini-app on GPUs (`PORTING_NOTES.md`, section
+9). libCEED uses GitHub issues; PETSc uses GitLab issues
 (https://gitlab.com/petsc/petsc/-/issues), not GitHub.
 
 | Draft | For | Already reported? | Ready? |
@@ -89,7 +89,7 @@ for run in "2:-m 200" "2:-m 200 $gpu" "1:-m 300 $gpu" "2:-m 300 $gpu"; do echo "
 
 `petsc-gamg-rebuild.c` is not attached to a draft. It was written to find out why
 rebuilding GAMG after correcting the block size of a Galerkin coarse operator hangs in
-cuSPARSE in the MOLHO mini-app (`PORTING_NOTES.md`, section 7.8). On the GPU (L40S,
+cuSPARSE in the MOLHO mini-app (`PORTING_NOTES.md`, sections 4.1 and 7.6). On the GPU (L40S,
 2026-12-14) it does **not** hang, with its own matrix: all combinations of
 `-set_block_size` and `-rebuild` give the CPU's results. What it does show:
 
@@ -112,7 +112,7 @@ cuSPARSE spins if they contain a NaN with all bits set. Confirmed for the mini-a
 (L40S, 2026-12-14): the `molho` of commit `490749bc6` hangs in the ISMIP-HOM A test on
 80 x 80 nodes (twice) and converges with `MALLOC_PERTURB_=255` and with
 `MALLOC_PERTURB_=85` (glibc: new and freed memory are filled), see `PORTING_NOTES.md`,
-section 7.8. `petsc-gamg-rebuild.c -poison_heap 30` (fill heap memory with 0xFF bytes
+section 4.1. `petsc-gamg-rebuild.c -poison_heap 30` (fill heap memory with 0xFF bytes
 and free it before anything else) does **not** hang, so this program is not a
 reproducer for #2018.
 

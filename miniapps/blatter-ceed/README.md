@@ -62,8 +62,8 @@ Tested setup (all 287 tests pass, with `/gpu/cuda/gen` and `/gpu/cuda/ref`):
 | MPI | MPICH from conda-forge (not GPU-aware). Open MPI from conda-forge is GPU-aware and works, too: see below. |
 | libCEED | 1.1.2 built from source with `CUDA_TARGETS=sm_86` |
 
-What it took, step by step. Sections 4.1 and 6 of `PORTING_NOTES.md` have the details
-and the timings.
+What it took, step by step. Sections 4.1, 6 and 9 of `PORTING_NOTES.md` have the
+details and the timings.
 
 A second machine, a cluster node with L40S cards (compute capability 8.9, driver
 610.57, CUDA 13.3): all 411 tests pass with the same PETSc from conda-forge, Open MPI
@@ -137,7 +137,7 @@ CUDA_DIR=/usr/local/cuda PREFIX=$HOME/local/blatter-gpu scripts/gpu-build.sh
 ```
 
 **A GPU-aware MPI (optional).** Not needed with one rank per GPU, and more than one rank
-on one GPU is much slower (`PORTING_NOTES.md`, section 6.5). conda-forge's Open MPI is
+on one GPU is much slower (`PORTING_NOTES.md`, section 4.1). conda-forge's Open MPI is
 built with CUDA support, switched off by default:
 
 ```bash
@@ -181,9 +181,9 @@ the GPU ("GPU %F") and how much data was copied between the CPU and the GPU
 ("CpuToGpu", "GpuToCpu": count and size in MB). With SOR smoothing `MatSOR` shows 0% and
 gigabytes of copies.
 
-The mini-app contains three workarounds for problems found on the GPU, one for libCEED
-and two for PETSc 3.26.2 (see `-coo_sync_host` and `-fix_level_block_sizes` below, and
-items 15 to 17 in section 4.1 of `PORTING_NOTES.md`). Without the PETSc ones a solve
+The mini-app contains workarounds for problems found on the GPU in libCEED and in
+PETSc 3.26.2 (see `-coo_sync_host` and `-fix_level_block_sizes` below, and section 9 of
+`PORTING_NOTES.md`). Without the PETSc ones a solve
 with a multigrid preconditioner still converges, but takes several times more
 iterations or does not converge at all.
 
@@ -214,7 +214,7 @@ smoothers (`CONFIGS`: `sor`, `cheb2`, `cheb4`); see the comment at the top of th
 | `PETSc is configured with GPU support, but your MPI is not GPU-aware` | `-use_gpu_aware_mpi 0` on the command line, in `PETSC_OPTIONS` or in `BLATTER_TEST_OPTIONS` (tests) |
 | `cudaErrorUnsupportedPtxVersion` (222), e.g. in `MatSetValuesCOO()` | a CUDA toolkit newer than the driver: pin `cuda-version` (step 2) and set `CUDA_TARGETS` (step 3) |
 | `-verify_only` with `/gpu/cuda/ref`: Jacobians differ by a relative 1.0 | libCEED's kernels failed to load without an error message: `CUDA_TARGETS` (step 3) |
-| a run hangs in the setup of GAMG (`cusparseSpGEMM_compute()` in a stack trace) | uninitialized memory in PETSc 3.26.2's `MatPtAP()` for GPU matrices (PETSc issue #2018): `export MALLOC_PERTURB_=255` (with Open MPI: `mpiexec -x MALLOC_PERTURB_`); see `PORTING_NOTES.md`, section 7.8 |
+| a run hangs in the setup of GAMG (`cusparseSpGEMM_compute()` in a stack trace) | uninitialized memory in PETSc 3.26.2's `MatPtAP()` for GPU matrices (PETSc issue #2018): `export MALLOC_PERTURB_=255` (with Open MPI: `mpiexec -x MALLOC_PERTURB_`); see `PORTING_NOTES.md`, section 4.1 |
 | `cudaErrorMemoryAllocation` in a factorization | a direct (LU) coarse solver on a large grid does not fit into GPU memory: use `-bp_mg_coarse_pc_type gamg` |
 | many more KSP iterations than on a CPU | see the workarounds above; `-bp_ksp_view` shows the block size (`bs=2`) of coarse-level matrices. The `iterations.*` tests check this. |
 
@@ -252,7 +252,7 @@ Options (see also `./build/blatter -help`):
 | `-time_steps N` | emulate N time steps: repeat the setup (libCEED objects, matrix, solver) and the solve, and report the time spent in each part (see `STEPS` in `scripts/solve-bench.sh`) |
 | `-keep_matrix` | with `-time_steps`: keep the Jacobian matrix (and skip the computation of its sparsity pattern) if the lists of elements and faces and the set of prescribed nodes did not change |
 | `-fixed_matrix` | create the Jacobian matrix once, with the sparsity pattern of the whole grid (ice-free elements included), and scatter the blocks libCEED computes into it: the matrix does not depend on the geometry |
-| `-keep_solver` | with `-time_steps`: keep the solver (SNES, KSP, PC) from one step to the next, as PISM does (only while the matrix is kept: see `PORTING_NOTES.md`, section 6.4) |
+| `-keep_solver` | with `-time_steps`: keep the solver (SNES, KSP, PC) from one step to the next, as PISM does (only while the matrix is kept: see `PORTING_NOTES.md`, section 6.3) |
 | `-verify`, `-verify_only` | compare operators of the two paths at a random state |
 | `-verify_coarse` | libCEED path with `-bp_pc_mg_galerkin none`: compare each Jacobian assembled on a coarse multigrid level to the native one |
 | `-o file` | save the solution (PETSc binary, natural ordering, shape `(My, Mx, Mz, 2)`) |
@@ -264,7 +264,7 @@ Multigrid: as in PISM, coarse levels are coarsened in the vertical direction onl
 libCEED path uses Galerkin coarse operators unless told otherwise (`-bp_pc_mg_galerkin
 both`, set automatically); with `-bp_pc_mg_galerkin none` it assembles coarse operators on
 the coarse grids, too (`ceed_level()` in `src/ceed/setup.cc`; `PORTING_NOTES.md`, section
-6.9).
+6.4).
 
 ## MOLHO
 
@@ -319,7 +319,7 @@ python scripts/molho-vs-blatter.py build --np 4
 
 Limits:
 
-- Ice margins on land only, and only with `-H_reg` (section 7.10 of the notes): the
+- Ice margins on land only, and only with `-H_reg` (section 7.8 of the notes): the
   equations are solved on the whole grid, ice-free ground included, so the set of
   elements never changes and the bed has to resist sliding everywhere (a positive yield
   stress). No floating ice, no calving fronts (no water pressure), no Dirichlet
@@ -333,7 +333,7 @@ Limits:
   otherwise. With `-molho_pc_mg_galerkin none` Jacobians are computed on coarse grids
   using inputs restricted from the finer grid (`src/molho/levels.cc`); `-mg_matrix_free`
   needs this and sets it.
-- GPUs (section 7.8 of the notes): all tests pass (operator checks on 1, 2 and 4 ranks,
+- GPUs (section 7.6 of the notes): all tests pass (operator checks on 1, 2 and 4 ranks,
   solves on 1 and 2). PETSc's
   point-block Jacobi fails with GPU matrices on several ranks, which is why the default
   smoother is `pbjacobi_spmv`. One card (46 GB) is too small for 4 million unknowns.

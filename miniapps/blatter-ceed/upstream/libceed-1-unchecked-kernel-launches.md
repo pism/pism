@@ -74,4 +74,4 @@ pull requests for `cudaGetLastError`, `cuda-ref-vector`, `CeedDeviceSetValue_Cud
 - No standalone reproducer: reproducing needs a CUDA toolkit newer than the driver and a
   build without `CUDA_TARGETS`. The report rests on the code and on what we observed.
 - Context, if wanted: https://github.com/pism/pism/tree/ceed/miniapps/blatter-ceed
-  (`PORTING_NOTES.md`, section 4.1, items 13 and 14).
+  (`PORTING_NOTES.md`, sections 4.1 and 9).

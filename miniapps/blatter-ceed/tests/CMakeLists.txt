@@ -278,8 +278,8 @@ run(pair regularized_coulomb 1 ismip-hom-d-010 --tolerance 1e-9 -- -ceed ${defau
 # smoothing, so that all of it can run on a GPU (see scripts/solve-bench.sh).
 #
 # All the tests above pass with a preconditioner that is weaker than it should be, as
-# long as it is weak for both assembly paths. This happened on a GPU: see item 17 in
-# section 4.1 of PORTING_NOTES.md. On CPUs this solve takes 18 KSP iterations (1 and 2
+# long as it is weak for both assembly paths. This happened on a GPU: see `petsc-1` in
+# section 9 of PORTING_NOTES.md. On CPUs this solve takes 18 KSP iterations (1 and 2
 # ranks, both assembly paths) and 53 or more if coarse-level operators lose their block
 # size.
 set(gamg
