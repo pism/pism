@@ -51,7 +51,15 @@ Changes since v2.3.0
   positive contributions are set to zero at every time step, before the average over the
   reporting interval, so ice moving back onto grounded cells cannot offset the outflow.
   The scalar `grounding_line_flux` time series is unchanged.
-
+- Add two more 2D diagnostics:
+  `tendency_of_ice_mass_due_to_basal_mass_flux_{grounded,floating}`. These are
+  equivalent to `basal_mass_flux_{grounded,floating}`, but in `Gt/year` instead of
+  `kg/(m^2 year)`.
+- Fix two latent bugs in FEM code (`src/util/fem/Element.cc`): the `z` component of the
+  dot product used to compute derivatives of shape functions, and the sign of `x` and `y`
+  components of normals to top and bottom faces of 3D `Q1` elements
+  (`fem::Q1Element3Face::normal()`). Neither affects model results: the former was used
+  by 2D elements only and PISM uses normals to lateral faces only.
 - Add `stress_balance.ssa.fem.dirichlet_scale` (default 1e9, unchanged), the scaling of the
   identity blocks `SSAFEM` puts into the Jacobian at Dirichlet nodes and, when
   `stress_balance.calving_front_stress_bc` is set, at ice-free nodes. This was previously
