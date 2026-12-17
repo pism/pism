@@ -37,8 +37,7 @@ On GPUs (`/gpu/cuda/gen` and `/gpu/cuda/ref`, `cuda` vectors, `aijcusparse` matr
 the Blatter suite configured for the two CUDA backends passes (287 tests, including the
 marine case with its 100-point quadrature), with the same operator-level agreement as on
 CPUs. The MOLHO suite passed when it was last run there (92 tests, then the 18 tests of
-multigrid levels, then the 23 tests of ice margins, section 7.8); the 14 tests of
-section 7.9 have not run on a GPU.
+multigrid levels, the 23 tests of ice margins and the 12 tests of section 7.9).
 
 The main results:
 
@@ -783,7 +782,8 @@ that stands 1500 m or more above the ice around it. Largest basal speed (m/year)
 - Multigrid is not affected: 40 KSP iterations with Galerkin coarse operators, operators
   on coarse grids and matrix-free levels (129 x 129), as without the pillar.
 - 14 tests (`molho.*nunatak*`), among them one that solves with two heights and requires
-  equal solutions with the clip and different ones without. Not run on a GPU yet.
+  equal solutions with the clip and different ones without. The 12 of them that the
+  GPU build has pass on chinook (L40S, both CUDA backends).
 
 Limits:
 
