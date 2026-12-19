@@ -17,6 +17,7 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include <cassert>
+#include <cmath>
 #include <limits>
 
 #include "Hydrology.hh"
@@ -340,21 +341,6 @@ void Routing::water_thickness_staggered(const array::Scalar &W,
 }
 
 
-//! Compute the nonlinear conductivity at the center of cell edges.
-/*!
-  Computes
-
-  \f[ K = K(W, \nabla P, \nabla b) = k W^{\alpha-1} |\nabla R|^{\beta-2} \f]
-
-  on the staggered grid, where \f$R = P+\rho_w g b\f$.  We denote
-
-  \f[ \Pi = |\nabla R|^2 \f]
-
-  internally; this is computed on a staggered grid by a Mahaffy-like ([@ref Mahaffy])
-  scheme. This requires \f$R\f$ to be defined on a box stencil of width 1.
-
-  Also returns the maximum over all staggered points of \f$ K W \f$.
-*/
 //! Compute the parts of the conductivity and velocity that depend only on the hydraulic
 //! potential R = P + rho_w g b.
 /*!
@@ -389,6 +375,14 @@ void Routing::compute_R_gradient(const array::Scalar &pressure,
   // gradient might be 10^7 Pa per 10^4 m or 10^3 Pa/m.
   const double eps = beta < 2.0 ? 1.0 : 0.0;
 
+  // Avoid calling pow() in the default case (beta = 3/2): x^{-1/4} = 1 / sqrt(sqrt(x)). This
+  // matters in hydrology::Distributed, which calls this method every sub-step.
+  const bool default_beta = (beta == 1.5);
+  auto factor = [=](double grad_squared) {
+    double x = grad_squared + eps * eps;
+    return default_beta ? 1.0 / sqrt(sqrt(x)) : pow(x, betapow);
+  };
+
   for (auto p : m_grid->points()) {
     const int i = p.i(), j = p.j();
 
@@ -402,11 +396,11 @@ void Routing::compute_R_gradient(const array::Scalar &pressure,
 
       dRdx = (m_R(i + 1, j) - m_R(i, j)) / m_dx;
       dRdy = (m_R(i + 1, j + 1) + m_R(i, j + 1) - m_R(i + 1, j - 1) - m_R(i, j - 1)) / (4.0 * m_dy);
-      conductivity_factor(i, j, 0) = pow(dRdx * dRdx + dRdy * dRdy + eps * eps, betapow);
+      conductivity_factor(i, j, 0) = factor(dRdx * dRdx + dRdy * dRdy);
 
       dRdx = (m_R(i + 1, j + 1) + m_R(i + 1, j) - m_R(i - 1, j + 1) - m_R(i - 1, j)) / (4.0 * m_dx);
       dRdy = (m_R(i, j + 1) - m_R(i, j)) / m_dy;
-      conductivity_factor(i, j, 1) = pow(dRdx * dRdx + dRdy * dRdy + eps * eps, betapow);
+      conductivity_factor(i, j, 1) = factor(dRdx * dRdx + dRdy * dRdy);
     } else {
       // beta == 2: |grad R|^{beta-2} = 1
       conductivity_factor(i, j, 0) = 1.0;
@@ -431,21 +425,36 @@ void Routing::compute_conductivity(const array::Staggered &W,
     k     = m_config->get_number("hydrology.hydraulic_conductivity"),
     alpha = m_config->get_number("hydrology.thickness_power_in_flux");
 
+  // Computes W^{alpha-1}, avoiding expensive pow() calls for common values of alpha: this is
+  // evaluated at every staggered grid point during every sub-step. Note that x^{1/4} =
+  // sqrt(sqrt(x)).
+  const bool
+    default_alpha = (alpha == 1.25),
+    linear        = (alpha == 1.0);
+  auto W_power = [=](double w) {
+    return default_alpha ? sqrt(sqrt(w)) : (linear ? 1.0 : pow(w, alpha - 1.0));
+  };
+
   array::AccessScope list({ &result, &W, &conductivity_factor });
 
-  KW_max = 0.0;
+  // use local variables to avoid accessing memory more than necessary
+  double KW_max_local = 0.0;
 
   for (auto p : m_grid->points()) {
     const int i = p.i(), j = p.j();
 
     for (int o = 0; o < 2; ++o) {
-      result(i, j, o) = k * pow(W(i, j, o), alpha - 1.0) * conductivity_factor(i, j, o);
+      const double
+        w = W(i, j, o),
+        K = k * W_power(w) * conductivity_factor(i, j, o);
 
-      KW_max = std::max(KW_max, result(i, j, o) * W(i, j, o));
+      result(i, j, o) = K;
+
+      KW_max_local = std::max(KW_max_local, K * w);
     }
   }
 
-  KW_max = GlobalMax(m_grid->com, KW_max);
+  KW_max = GlobalMax(m_grid->com, KW_max_local);
 
   result.update_ghosts();
 }
