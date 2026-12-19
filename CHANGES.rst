@@ -35,6 +35,10 @@ Changes since v2.3.0
   the time spent computing conductivity and removes two ghost communications per sub-step,
   with no change in results. (The `distributed` model, where the pressure evolves, is
   unaffected.)
+- Avoid `pow()` calls when computing the conductivity in `routing` and `distributed`
+  subglacial hydrology models if `hydrology.thickness_power_in_flux` is 1.25 (the default)
+  or 1 and if `hydrology.gradient_power_in_flux` is 1.5 (the default). Results change at the
+  level of rounding errors.
 - Add a ISMP7 surface model that uses the gradients but not the anomalies, and adds runoff.
 - Allow the Blatter stress balance to restart from SSA velocities: if `uvel_sigma` and
   `vvel_sigma` are not present in the input file but `u_ssa` and `v_ssa` are, use the
