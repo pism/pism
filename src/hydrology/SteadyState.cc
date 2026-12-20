@@ -95,6 +95,15 @@ SteadyState::SteadyState(std::shared_ptr<const Grid> grid)
 void SteadyState::update_impl(double t, double dt, const Inputs& inputs) {
   NullTransport::update_impl(t, dt, inputs);
 
+  // Accumulate time-integrated surface input so the next flux update can be driven by the
+  // time-averaged input rate. This matters for model-derived (runoff) input, which is
+  // strongly seasonal; the flux is only re-solved every flux_update_interval, so a snapshot
+  // taken at the update instant would misrepresent the interval. (For file-based forcing the
+  // instantaneous rate is used directly, preserving the original behavior.)
+  if (m_from_runoff) {
+    m_input_accumulator.add(dt, m_surface_input_rate);
+  }
+
   double t_next = m_t_last + max_timestep(m_t_last, nullptr).value();
 
   if (t >= t_next or std::abs(t_next - t) < m_t_eps or
