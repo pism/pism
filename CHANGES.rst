@@ -8,6 +8,12 @@ Changes since v2.3.0
   equivalent to `basal_mass_flux_{grounded,floating}`, but in `Gt/year` instead of
   `kg/(m^2 year)`.
 
+- Fix the time-averaged subglacial water flux (`bwatflux` and other diagnostics using it)
+  in `routing` and `distributed` hydrology models: the flux during each hydrology sub-step
+  was weighted using the length of the *previous* sub-step, so the first sub-step had zero
+  weight and the last one was not included at all. In particular, the reported flux was
+  zero if PISM took one hydrology sub-step per time step.
+
 - Fix two latent bugs in FEM code (`src/util/fem/Element.cc`): the `z` component of the
   dot product used to compute derivatives of shape functions, and the sign of `x` and `y`
   components of normals to top and bottom faces of 3D `Q1` elements
