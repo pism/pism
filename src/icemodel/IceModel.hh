@@ -78,6 +78,9 @@ class FloatKill;
 class HayhurstCalving;
 class CalvingAtThickness;
 class IcebergRemover;
+class CliffCalvingShear;
+class CliffCalvingTensile;
+class LinearCalving;
 }
 
 class FractureDensity;
@@ -162,6 +165,10 @@ public:
   const Geometry& geometry() const;
   const GeometryEvolution& geometry_evolution() const;
 
+  //! Prescribed vertically-averaged ice hardness (see
+  //! `stress_balance.averaged_hardness.enabled`).
+  const array::Scalar& averaged_hardness() const;
+
   double dt() const;
 
   CFLData max_timestep_cfl_3d() const;
@@ -171,6 +178,7 @@ public:
 protected:
   virtual void allocate_submodels();
   virtual void allocate_stressbalance();
+  bool will_be_regridded(const std::string &name) const;
   virtual void allocate_age_model();
   virtual void allocate_isochrones();
   virtual void allocate_bed_deformation();
@@ -318,6 +326,9 @@ protected:
   std::shared_ptr<calving::EigenCalving>       m_eigen_calving;
   std::shared_ptr<calving::HayhurstCalving>    m_hayhurst_calving;
   std::shared_ptr<calving::vonMisesCalving>    m_vonmises_calving;
+  std::shared_ptr<calving::CliffCalvingShear>   m_cliff_calving_shear;
+  std::shared_ptr<calving::CliffCalvingTensile> m_cliff_calving_tensile;
+  std::shared_ptr<calving::LinearCalving>       m_linear_calving;
   std::shared_ptr<PrescribedRetreat>           m_prescribed_retreat;
 
   // scalar time-dependent scaling for retreat rates coming from eigen calving, von Mises
@@ -325,6 +336,10 @@ protected:
   std::unique_ptr<ScalarForcing> m_calving_rate_factor;
 
   std::shared_ptr<FrontRetreat> m_front_retreat;
+
+  // ice melt scaling factor is an optional input of surface models used by PDD and
+  // debm_simple
+  std::shared_ptr<array::Scalar> m_ice_melt_scaling_factor;
 
   std::shared_ptr<surface::SurfaceModel>      m_surface;
   std::shared_ptr<ocean::OceanModel>          m_ocean;
@@ -341,6 +356,11 @@ protected:
 
   //! ghosted
   array::Scalar2 m_basal_yield_stress;
+  //! prescribed vertically-averaged ice hardness ("hardav"); used instead of the
+  //! enthalpy-derived hardness if `stress_balance.averaged_hardness.enabled` is set
+  array::Scalar m_averaged_hardness;
+  //! true if the prescribed hardness above is used
+  bool m_use_averaged_hardness;
   //! rate of production of basal meltwater (ice-equivalent); no ghosts
   array::Scalar m_basal_melt_rate;
   //! temperature at the top surface of the bedrock thermal layer

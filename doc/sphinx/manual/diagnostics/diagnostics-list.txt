@@ -516,6 +516,7 @@ Spatially-variable fields
 
    :Units: kg m^-2 s^-1
    :Description: mass flux at the basal surface of ice shelves
+   :Comment: positive mass flux corresponds to ice loss into the ocean
 
 #. ``shelfbtemp``
 
@@ -767,6 +768,20 @@ Spatially-variable fields
 
    :Units: Gt year^-1
    :Description: average basal mass flux over reporting interval
+   :Standard name: ``tendency_of_land_ice_mass_due_to_basal_mass_balance``
+   :Comment: positive flux corresponds to ice gain
+
+#. ``tendency_of_ice_mass_due_to_basal_mass_flux_floating``
+
+   :Units: Gt year^-1
+   :Description: average basal mass flux over the reporting interval (floating areas)
+   :Standard name: ``tendency_of_land_ice_mass_due_to_basal_mass_balance``
+   :Comment: positive flux corresponds to ice gain
+
+#. ``tendency_of_ice_mass_due_to_basal_mass_flux_grounded``
+
+   :Units: Gt year^-1
+   :Description: average basal mass flux over the reporting interval (grounded areas)
    :Standard name: ``tendency_of_land_ice_mass_due_to_basal_mass_balance``
    :Comment: positive flux corresponds to ice gain
 

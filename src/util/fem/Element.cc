@@ -55,7 +55,7 @@ static Vector3 column(const double A[3][3], size_t k) {
 
 // dot product of a vector and a [dx, dy, dz] vector in Germ
 static double dot(const Vector3 &v, const Germ &a) {
-  return a.dx * v.x + a.dy * v.y + a.dz + v.z;
+  return a.dx * v.x + a.dy * v.y + a.dz * v.z;
 }
 
 //! Invert a 3x3 matrix
@@ -85,9 +85,9 @@ static void invert(const double A[3][3], double result[3][3]) {
   }
 }
 
-//! Compute derivatives with respect to x,y using J^{-1} and derivatives with respect to xi, eta.
+//! Compute derivatives with respect to x,y,z using J^{-1} and derivatives with respect to
+//! xi, eta, zeta.
 static Germ multiply(const double A[3][3], const Germ &v) {
-  // FIXME: something is not right here
   return {v.val,
           dot(row(A, 0), v),
           dot(row(A, 1), v),
@@ -513,12 +513,7 @@ void Q1Element3::reset(int i, int j, int k, const double *z) {
 
     for (unsigned int n = 0; n < m_n_chi; n++) {
       auto &chi = m_chi[q * m_n_chi + n];
-      // FIXME: I should be able to use multiply() defined above, but there must be a bug
-      // there...
-      m_germs[q * m_n_chi + n] = {chi.val,
-                                  J_inv[0][0] * chi.dx + J_inv[0][1] * chi.dy + J_inv[0][2] * chi.dz,
-                                  J_inv[1][0] * chi.dx + J_inv[1][1] * chi.dy + J_inv[1][2] * chi.dz,
-                                  J_inv[2][0] * chi.dx + J_inv[2][1] * chi.dy + J_inv[2][2] * chi.dz};
+      m_germs[q * m_n_chi + n] = multiply(J_inv, chi);
     }
   }
 }
@@ -610,6 +605,13 @@ void Q1Element3Face::reset(int face, const double *z) {
     case fem::q13d::FACE_BOTTOM:
     case fem::q13d::FACE_TOP:
       {
+        // The face is the surface (x(xi), y(eta), z(xi, eta)), so the vector
+        //
+        // d/dxi (x, y, z) x d/deta (x, y, z) = (-a, -b, c)
+        //
+        // is normal to it and its magnitude is the area scaling factor. This vector
+        // points up, i.e. it is the outward normal for the top face; flip it for the
+        // bottom face.
         double
           a =  0.5 * m_dy * dz.x,
           b =  0.5 * m_dx * dz.y,
@@ -618,7 +620,7 @@ void Q1Element3Face::reset(int face, const double *z) {
         m_weights[q] *= M;
 
         M *= sign;
-        m_normals[q] = {a / M, b / M, c / M};
+        m_normals[q] = {-a / M, -b / M, c / M};
       }
       break;
     }
