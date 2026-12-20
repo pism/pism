@@ -21,6 +21,8 @@
 
 #include "pism/hydrology/Hydrology.hh"
 #include "pism/util/array/Staggered.hh"
+#include "pism/util/petscwrappers/KSP.hh"
+#include "pism/util/petscwrappers/Mat.hh"
 
 namespace pism {
 
@@ -114,8 +116,9 @@ protected:
 
   array::Staggered1 m_Qstag_average;
 
-  // edge-centered (staggered) water velocity
-  array::Staggered m_Vstag;
+  // edge-centered (staggered) water velocity (ghosts are used and updated by the
+  // semi-implicit time stepping only)
+  array::Staggered1 m_Vstag;
 
   // edge-centered (staggered) W values (averaged from regular)
   array::Staggered1 m_Wstag;
@@ -194,6 +197,24 @@ protected:
                     const array::Scalar &basal_melt_rate,
                     array::Scalar &Wtill_new);
 
+  // Semi-implicit time stepping (prototype; see `hydrology.routing.implicit.enabled`)
+  int implicit_W_step(double dt,
+                      const array::CellType1  &cell_type,
+                      const array::Scalar1    *no_model_mask,
+                      const array::Scalar     &surface_input_rate,
+                      const array::Scalar     &basal_melt_rate,
+                      const array::Scalar1    &W,
+                      const array::Staggered1 &Wstag,
+                      const array::Scalar     &Wtill,
+                      const array::Scalar     &Wtill_new,
+                      const array::Staggered1 &K,
+                      const array::Staggered1 &V,
+                      array::Scalar           &W_new);
+
+  // right hand side of the linear system
+  array::Scalar m_rhs;
+  petsc::KSP m_ksp;
+  petsc::Mat m_A;
 private:
   virtual void initialization_message() const;
 };

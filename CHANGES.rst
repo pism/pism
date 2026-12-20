@@ -165,6 +165,12 @@ Changes since v2.3.0
   subglacial hydrology models if `hydrology.thickness_power_in_flux` is 1.25 (the default)
   or 1 and if `hydrology.gradient_power_in_flux` is 1.5 (the default). Results change at the
   level of rounding errors.
+- Add an experimental semi-implicit time stepping scheme to the `routing` subglacial
+  hydrology model (backward Euler with lagged conductivity; one linear solve per sub-step).
+  Set `hydrology.routing.implicit.enabled` to use it;
+  `hydrology.routing.implicit.time_step_factor` sets the sub-step length relative to the
+  stability limit of the explicit scheme. Use `-hydrology_ksp_...` options to control the
+  linear solver. See the manual section about the `routing` model for details.
 - Fix PICOP subglacial discharge at coarse resolution. When the discharge governing length
   scale `5L'` (Pelle et al. 2023) is smaller than the grid spacing, the plume no longer
   reached any floating cell center and `picop_discharge_flux`/`picop_fresh_water_melt_rate`
