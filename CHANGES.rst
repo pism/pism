@@ -150,6 +150,12 @@ Changes since v2.3.0
   subglacial hydrology models if `hydrology.thickness_power_in_flux` is 1.25 (the default)
   or 1 and if `hydrology.gradient_power_in_flux` is 1.5 (the default). Results change at the
   level of rounding errors.
+- Add an experimental semi-implicit time stepping scheme to the `routing` subglacial
+  hydrology model (backward Euler with lagged conductivity; one linear solve per sub-step).
+  Set `hydrology.routing.implicit.enabled` to use it;
+  `hydrology.routing.implicit.time_step_factor` sets the sub-step length relative to the
+  stability limit of the explicit scheme. Use `-hydrology_ksp_...` options to control the
+  linear solver. See the manual section about the `routing` model for details.
 - Allow the Blatter stress balance to restart from SSA velocities: if `uvel_sigma` and
   `vvel_sigma` are not present in the input file but `u_ssa` and `v_ssa` are, use the
   (vertically constant) SSA velocity as a depth-independent initial guess.

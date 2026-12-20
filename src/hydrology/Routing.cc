@@ -32,6 +32,8 @@
 #include "pism/util/Context.hh"
 #include "pism/util/Logger.hh"
 #include "pism/util/io/IO_Flags.hh"
+#include "pism/util/petscwrappers/DM.hh"
+#include "pism/util/petscwrappers/Vec.hh"
 
 namespace pism {
 namespace hydrology {
@@ -173,7 +175,8 @@ Routing::Routing(std::shared_ptr<const Grid> grid)
     m_R(grid, "potential_workspace"), /* box stencil used */
     m_dx(grid->dx()),
     m_dy(grid->dy()),
-    m_bottom_surface(grid, "ice_bottom_surface_elevation") {
+    m_bottom_surface(grid, "ice_bottom_surface_elevation"),
+    m_rhs(grid, "hydrology_implicit_rhs") {
 
   m_rg = (m_config->get_number("constants.fresh_water.density") *
           m_config->get_number("constants.standard_gravity"));
@@ -792,6 +795,230 @@ void Routing::update_W(double dt,
   m_input_change.add(dt, basal_melt_rate);
 }
 
+//! Perform a semi-implicit (backward Euler) step of the water thickness equation.
+/*!
+  Solves
+
+  \f[ \frac{W^{n+1} - W^n}{\Delta t} = - \nabla \cdot \left( \mathbf{V} W^{n+1} - D \nabla W^{n+1} \right) + \text{input} \f]
+
+  where the velocity \f$\mathbf{V} = -K \nabla R\f$ and the diffusivity \f$D = \rho_w g K
+  W\f$ are *lagged*, i.e. evaluated using \f$W^n\f$. This makes the problem linear in
+  \f$W^{n+1}\f$: one KSP solve per step.
+
+  The spatial discretization is the same as in the explicit scheme (first-order upwinding
+  for the advective part, centered differences for the diffusive one) and is written in
+  the flux form, so this step conserves water. The matrix is an M-matrix for *all* time
+  step lengths, so \f$W^{n+1}\f$ is non-negative if the right hand side is.
+
+  "Sinks" are cells where enforce_bounds() resets W to zero (ice-free, ocean, and "no
+  model" areas). Fluxes through cell faces next to a sink are computed treating the water
+  thickness in the sink as zero (this is what the explicit scheme does: W is reset to zero
+  there at the end of each step). A sink collects water entering it; this amount is then
+  removed and reported by enforce_bounds().
+
+  Returns the number of KSP iterations.
+*/
+int Routing::implicit_W_step(double dt,
+                             const array::CellType1  &cell_type,
+                             const array::Scalar1    *no_model_mask,
+                             const array::Scalar     &surface_input_rate,
+                             const array::Scalar     &basal_melt_rate,
+                             const array::Scalar1    &W,
+                             const array::Staggered1 &Wstag,
+                             const array::Scalar     &Wtill,
+                             const array::Scalar     &Wtill_new,
+                             const array::Staggered1 &K,
+                             const array::Staggered1 &V,
+                             array::Scalar           &W_new) {
+  PetscErrorCode ierr;
+
+  if (m_ksp.get() == nullptr) {
+    auto da = W.dm();           // stencil width 1
+
+    ierr = DMSetMatType(*da, MATAIJ);
+    PISM_CHK(ierr, "DMSetMatType");
+
+    ierr = DMCreateMatrix(*da, m_A.rawptr());
+    PISM_CHK(ierr, "DMCreateMatrix");
+
+    ierr = KSPCreate(m_grid->com, m_ksp.rawptr());
+    PISM_CHK(ierr, "KSPCreate");
+
+    ierr = KSPSetOptionsPrefix(m_ksp, "hydrology_");
+    PISM_CHK(ierr, "KSPSetOptionsPrefix");
+
+    // the matrix is not symmetric (upwinding)
+    ierr = KSPSetType(m_ksp, KSPBCGS);
+    PISM_CHK(ierr, "KSPSetType");
+
+    ierr = KSPSetTolerances(m_ksp, 1e-10, PETSC_DEFAULT, PETSC_DEFAULT, PETSC_DEFAULT);
+    PISM_CHK(ierr, "KSPSetTolerances");
+
+    ierr = KSPSetInitialGuessNonzero(m_ksp, PETSC_TRUE);
+    PISM_CHK(ierr, "KSPSetInitialGuessNonzero");
+
+    ierr = KSPSetFromOptions(m_ksp);
+    PISM_CHK(ierr, "KSPSetFromOptions");
+  }
+
+  const bool
+    include_floating = m_config->get_flag("hydrology.routing.include_floating_ice"),
+    periodic_x = (m_grid->periodicity() & grid::X_PERIODIC) != 0,
+    periodic_y = (m_grid->periodicity() & grid::Y_PERIODIC) != 0;
+
+  const int
+    Mx = m_grid->Mx(),
+    My = m_grid->My();
+
+  const double
+    cx = dt / m_dx,
+    cy = dt / m_dy;
+
+  // Assemble the matrix and the right hand side. Note: this block ensures that we are
+  // done modifying m_rhs and W_new before the KSPSolve() call below.
+  {
+  array::AccessScope list{&cell_type, &W, &Wstag, &Wtill, &Wtill_new, &K, &V,
+                          &surface_input_rate, &basal_melt_rate, &m_rhs, &W_new};
+  if (no_model_mask != nullptr) {
+    list.add(*no_model_mask);
+  }
+
+  // cells where enforce_bounds() resets the water thickness to zero
+  auto sink = [&](int i, int j) {
+    bool modeled = include_floating ? cell_type.icy(i, j) : cell_type.grounded_ice(i, j);
+    return (not modeled) or (no_model_mask != nullptr and (*no_model_mask)(i, j) > 0.5);
+  };
+
+  ParallelSection loop(m_grid->com);
+  try {
+    for (auto p : m_grid->points()) {
+      const int i = p.i(), j = p.j();
+
+      auto v  = V.star(i, j);
+      auto k  = K.star(i, j);
+      auto ws = Wstag.star(i, j);
+
+      // is there a neighbor in this direction?
+      const bool
+        has_e = periodic_x or i < Mx - 1,
+        has_w = periodic_x or i > 0,
+        has_n = periodic_y or j < My - 1,
+        has_s = periodic_y or j > 0;
+
+      // velocity and D / (grid spacing) at cell faces; no flux through the edges of the
+      // domain
+      const double
+        Ve = has_e ? v.e : 0.0,
+        Vw = has_w ? v.w : 0.0,
+        Vn = has_n ? v.n : 0.0,
+        Vs = has_s ? v.s : 0.0,
+        De = has_e ? m_rg * k.e * ws.e / m_dx : 0.0,
+        Dw = has_w ? m_rg * k.w * ws.w / m_dx : 0.0,
+        Dn = has_n ? m_rg * k.n * ws.n / m_dy : 0.0,
+        Ds = has_s ? m_rg * k.s * ws.s / m_dy : 0.0;
+
+      const bool sink_c = sink(i, j);
+
+      // The flux through the east face of the cell (i,j) is
+      //
+      // max(Ve, 0) * W(i,j) + min(Ve, 0) * W(i+1,j) - De * (W(i+1,j) - W(i,j))
+      //
+      // (and similarly for other faces), with W = 0 in sinks.
+      double diagonal = 1.0;
+      if (not sink_c) {
+        diagonal += (cx * (std::max(Ve, 0.0) + De - std::min(Vw, 0.0) + Dw) +
+                     cy * (std::max(Vn, 0.0) + Dn - std::min(Vs, 0.0) + Ds));
+      }
+
+      MatStencil row, col[5];
+      double values[5];
+      int n = 0;
+
+      auto add = [&](int I, int J, double value) {
+        col[n].i = I;
+        col[n].j = J;
+        col[n].c = 0;
+        values[n] = value;
+        ++n;
+      };
+
+      row.i = i;
+      row.j = j;
+      row.c = 0;
+
+      add(i, j, diagonal);
+      if (has_e) {
+        add(i + 1, j, sink(i + 1, j) ? 0.0 : cx * (std::min(Ve, 0.0) - De));
+      }
+      if (has_w) {
+        add(i - 1, j, sink(i - 1, j) ? 0.0 : cx * (-std::max(Vw, 0.0) - Dw));
+      }
+      if (has_n) {
+        add(i, j + 1, sink(i, j + 1) ? 0.0 : cy * (std::min(Vn, 0.0) - Dn));
+      }
+      if (has_s) {
+        add(i, j - 1, sink(i, j - 1) ? 0.0 : cy * (-std::max(Vs, 0.0) - Ds));
+      }
+
+      ierr = MatSetValuesStencil(m_A, 1, &row, n, col, values, INSERT_VALUES);
+      PISM_CHK(ierr, "MatSetValuesStencil");
+
+      const double
+        input_rate   = surface_input_rate(i, j) + basal_melt_rate(i, j),
+        Wtill_change = Wtill_new(i, j) - Wtill(i, j);
+
+      m_rhs(i, j) = W(i, j) + (dt * input_rate - Wtill_change);
+      // initial guess
+      W_new(i, j) = W(i, j);
+    }
+  } catch (...) {
+    loop.failed();
+  }
+  loop.check();
+  }
+
+  ierr = MatAssemblyBegin(m_A, MAT_FINAL_ASSEMBLY);
+  PISM_CHK(ierr, "MatAssemblyBegin");
+  ierr = MatAssemblyEnd(m_A, MAT_FINAL_ASSEMBLY);
+  PISM_CHK(ierr, "MatAssemblyEnd");
+
+  ierr = KSPSetOperators(m_ksp, m_A, m_A);
+  PISM_CHK(ierr, "KSPSetOperators");
+
+  ierr = KSPSolve(m_ksp, m_rhs.vec(), W_new.vec());
+  PISM_CHK(ierr, "KSPSolve");
+
+  KSPConvergedReason reason;
+  ierr = KSPGetConvergedReason(m_ksp, &reason);
+  PISM_CHK(ierr, "KSPGetConvergedReason");
+
+  if (reason < 0) {
+    throw RuntimeError::formatted(PISM_ERROR_LOCATION,
+                                  "hydrology: KSP iteration failed: %s",
+                                  KSPConvergedReasons[reason]);
+  }
+
+  PetscInt iterations = 0;
+  ierr = KSPGetIterationNumber(m_ksp, &iterations);
+  PISM_CHK(ierr, "KSPGetIterationNumber");
+
+  // accounting (compare update_W())
+  {
+    array::AccessScope list{&W_new, &m_rhs, &m_flow_change_incremental};
+
+    for (auto p : m_grid->points()) {
+      const int i = p.i(), j = p.j();
+      m_flow_change_incremental(i, j) = W_new(i, j) - m_rhs(i, j);
+    }
+  }
+
+  m_flow_change.add(1.0, m_flow_change_incremental);
+  m_input_change.add(dt, surface_input_rate);
+  m_input_change.add(dt, basal_melt_rate);
+
+  return static_cast<int>(iterations);
+}
+
 //! Update the model state variables W and Wtill by applying the subglacial hydrology model equations.
 /*!
   Runs the hydrology model from time t to time t + dt.  Here [t, dt]
@@ -813,6 +1040,13 @@ void Routing::update_impl(double t, double dt, const Inputs& inputs) {
     t_final     = t + dt,
     dt_max      = m_config->get_number("hydrology.maximum_time_step", "seconds"),
     tillwat_max = m_config->get_number("hydrology.tillwat_max");
+
+  // semi-implicit time stepping: steps are `implicit_factor` times longer than the ones
+  // allowed by stability of the explicit scheme
+  const bool implicit = m_config->get_flag("hydrology.routing.implicit.enabled");
+  const double implicit_factor =
+      m_config->get_number("hydrology.routing.implicit.time_step_factor");
+  int ksp_iterations = 0;
 
   m_Qstag_average.set(0.0);
 
@@ -859,20 +1093,23 @@ void Routing::update_impl(double t, double dt, const Inputs& inputs) {
 
     // to get Q, W needs valid ghosts (ghosts of m_Vstag are not used)
     // updates ghosts of m_Qstag
-    profiling().begin("routing_flux");
-    advective_fluxes(m_Vstag, m_W, m_Qstag);
-    profiling().end("routing_flux");
+    if (not implicit) {
+      profiling().begin("routing_flux");
+      advective_fluxes(m_Vstag, m_W, m_Qstag);
+      profiling().end("routing_flux");
 
-    m_Qstag_average.add(hdt, m_Qstag);
+      m_Qstag_average.add(hdt, m_Qstag);
+    }
 
     {
       const double
         dt_cfl    = max_timestep_W_cfl(),
-        dt_diff_w = max_timestep_W_diff(maxKW);
+        dt_diff_w = max_timestep_W_diff(maxKW),
+        factor    = implicit ? implicit_factor : 1.0;
 
       hdt = std::min(t_final - ht, dt_max);
-      hdt = std::min(hdt, dt_cfl);
-      hdt = std::min(hdt, dt_diff_w);
+      hdt = std::min(hdt, factor * dt_cfl);
+      hdt = std::min(hdt, factor * dt_diff_w);
     }
 
     m_log->message(3, "  hydrology step %05d, dt = %f s\n", step_counter, hdt);
@@ -900,7 +1137,37 @@ void Routing::update_impl(double t, double dt, const Inputs& inputs) {
 
     // update Wnew from W, Wtill, Wtillnew, Wstag, Q, input_rate
     // uses ghosts of m_W, m_Wstag, m_Qstag, m_Kstag
-    {
+    if (implicit) {
+      profiling().begin("routing_W_implicit");
+      m_Vstag.update_ghosts();
+      ksp_iterations += implicit_W_step(hdt,
+                                        inputs.geometry->cell_type,
+                                        inputs.no_model_mask,
+                                        m_surface_input_rate,
+                                        m_basal_melt_rate,
+                                        m_W, m_Wstag,
+                                        m_Wtill, m_Wtillnew,
+                                        m_Kstag, m_Vstag,
+                                        m_Wnew);
+      // remove water in ice-free areas and account for changes
+      enforce_bounds(inputs.geometry->cell_type,
+                     inputs.no_model_mask,
+                     0.0,        // do not limit maximum thickness
+                     0.0,        // transportable water thickness under the ocean
+                     m_Wnew,
+                     m_grounded_margin_change,
+                     m_grounding_line_change,
+                     m_conservation_error_change,
+                     m_no_model_mask_change);
+
+      // transfer new into old (updates ghosts of m_W)
+      m_W.copy_from(m_Wnew);
+
+      // advective flux during this step (diagnostic)
+      advective_fluxes(m_Vstag, m_W, m_Qstag);
+      m_Qstag_average.add(hdt, m_Qstag);
+      profiling().end("routing_W_implicit");
+    } else {
       profiling().begin("routing_W");
       update_W(hdt,
                m_surface_input_rate,
@@ -940,6 +1207,10 @@ void Routing::update_impl(double t, double dt, const Inputs& inputs) {
                  units::convert(m_sys, dt / step_counter, "seconds", "years"),
                  dt / step_counter,
                  (dt / step_counter) / 3600.0);
+  if (implicit) {
+    m_log->message(2, "  semi-implicit hydrology: %d KSP iterations (%.1f per sub-step)\n",
+                   ksp_iterations, static_cast<double>(ksp_iterations) / step_counter);
+  }
 }
 
 std::map<std::string, Diagnostic::Ptr> Routing::spatial_diagnostics_impl() const {

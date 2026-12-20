@@ -250,4 +250,163 @@ model behavior, especially on fine grids (e.g. `< 1` km).
    * - :opt:`-hydrology_thickness_power_in_flux` `\alpha`
      - `=\alpha` in formula :eq:`eq-flux`.
 
+.. _sec-hydrology-routing-time-stepping:
+
+Time stepping
+~~~~~~~~~~~~~
+
+The ``routing`` model solves the mass conservation equation :cite:`BuelervanPelt2015`
+
+.. math::
+   :label: eq-routing-mass-conservation
+
+   \diff{W}{t} + \diff{W_{\text{till}}}{t} = - \nabla \cdot \bq + \frac{m}{\rho_w},
+
+where `m/\rho_w` is the total water input rate. Using :eq:`eq-hydraulicpotential`, the
+flux :eq:`eq-flux` can be written as the sum of advective and diffusive parts:
+
+.. math::
+   :label: eq-routing-flux-split
+
+   \bq &= \mathbf{V}\, W - D\, \nabla W,
+
+   \mathbf{V} &= - K\, \nabla R,
+
+   D &= \rho_w g\, K\, W,
+
+   K &= k\, W^{\alpha - 1}\, |\nabla R|^{\beta - 2},
+
+   R &= P_o + \rho_w g\, b.
+
+Here `R` is the part of the hydraulic potential that does not depend on `W`. It does not
+change during a hydrology update, so `\nabla R` and `|\nabla R|^{\beta - 2}` are computed
+once per update.
+
+Both schemes described below use the same spatial discretization on the PISM grid:
+first-order upwinding for the advective flux `\mathbf{V}\,W` and centered differences for
+the diffusive flux `D\,\nabla W`, with `\mathbf{V}`, `K`, and `D` evaluated at centers of
+cell faces.
+
+By default PISM uses the *explicit* (forward Euler) scheme from :cite:`BuelervanPelt2015`.
+It is stable (and keeps `W` non-negative) only if the length `\dt` of a hydrology sub-step
+satisfies
+
+.. math::
+   :label: eq-routing-explicit-limits
+
+   \dt &\le \dt_{\text{CFL}} = \frac{0.95}{2} \left( \frac{\max |u|}{\dx} + \frac{\max |v|}{\dy} \right)^{-1},
+
+   \dt &\le \dt_{D} = \frac{1}{4} \left[ \max(D) \left( \frac{1}{\dx^2} + \frac{1}{\dy^2} \right) \right]^{-1},
+
+where `\mathbf{V} = (u, v)`. The second restriction scales with the *square* of the grid
+spacing and becomes severe on fine grids and wherever water ponds. PISM takes as many
+sub-steps as needed to cover each "ice dynamics" time step (and no sub-step is longer than
+:config:`hydrology.maximum_time_step`); the number of sub-steps is reported at the
+default verbosity level.
+
+.. _sec-hydrology-routing-implicit:
+
+Semi-implicit time stepping (experimental)
+++++++++++++++++++++++++++++++++++++++++++
+
+Set :config:`hydrology.routing.implicit.enabled` to replace the explicit scheme with a
+*semi-implicit* one that is not subject to :eq:`eq-routing-explicit-limits`. A sub-step
+from `t^n` to `t^{n+1} = t^n + \dt` solves
+
+.. math::
+   :label: eq-routing-implicit
+
+   \frac{W^{n+1} - W^n}{\dt} = - \nabla \cdot \left( \mathbf{V}^n\, W^{n+1} - D^n\, \nabla W^{n+1} \right) + \frac{m}{\rho_w} - \frac{W_{\text{till}}^{n+1} - W_{\text{till}}^n}{\dt},
+
+i.e. it uses backward Euler for the transported quantity `W` and *lags* the nonlinear
+coefficients: `\mathbf{V}^n` and `D^n` (and so the conductivity `K^n`) are evaluated using
+`W^n`. The till water amount `W_{\text{till}}` is updated first, exactly as in the explicit
+scheme, so its change is a known source term.
+
+Writing `F` for the normal component of the flux through a cell face, the discrete flux
+through the face between cells `(i,j)` and `(i+1,j)` is
+
+.. math::
+   :label: eq-routing-implicit-face-flux
+
+   F_{i+\frac12,j} = \max(u, 0)\, W^{n+1}_{i,j} + \min(u, 0)\, W^{n+1}_{i+1,j} - D\, \frac{W^{n+1}_{i+1,j} - W^{n+1}_{i,j}}{\dx},
+
+with `u = u^n_{i+\frac12,j}` and `D = D^n_{i+\frac12,j}` (and similarly in the `y`
+direction), and each sub-step solves the linear system
+
+.. math::
+   :label: eq-routing-implicit-system
+
+   W^{n+1}_{i,j} + \dt \left( \frac{F_{i+\frac12,j} - F_{i-\frac12,j}}{\dx} + \frac{F_{i,j+\frac12} - F_{i,j-\frac12}}{\dy} \right) = W^n_{i,j} + \dt\, \frac{m_{i,j}}{\rho_w} - \left( W_{\text{till}}^{n+1} - W_{\text{till}}^n \right)_{i,j}.
+
+Design choices and their consequences:
+
+Lagged coefficients
+  Lagging `K`, `\mathbf{V}`, and `D` makes :eq:`eq-routing-implicit-system` *linear*, so a
+  sub-step costs one linear solve instead of a Newton iteration. The price is accuracy:
+  the scheme is first-order in time and its error grows with the length of a sub-step
+  because the conductivity is "frozen" during a sub-step. The scheme remains stable
+  regardless.
+
+Flux form
+  The same face flux :eq:`eq-routing-implicit-face-flux` is used by both cells sharing a
+  face, so the scheme conserves water up to the tolerance of the linear solver: lateral
+  flow only redistributes it.
+
+Upwinding and non-negativity
+  With first-order upwinding and non-negative `D` the matrix of
+  :eq:`eq-routing-implicit-system` has a positive diagonal, non-positive off-diagonal
+  entries, and is strictly diagonally dominant by columns for *all* `\dt > 0` (an
+  M-matrix). Its inverse has no negative entries, so `W^{n+1} \ge 0` whenever the right
+  hand side is non-negative: no time step restriction is needed to keep the water
+  thickness non-negative. The same upwinding makes the scheme first-order accurate in
+  space, like the explicit one.
+
+Margins and other "sinks"
+  In ice-free and ocean cells and in the "no model" strip PISM resets `W` to zero at the
+  end of every sub-step and reports the removed amount. The semi-implicit scheme treats
+  the water thickness in such cells as zero when computing fluxes through their faces
+  (as the explicit scheme effectively does), and lets these cells collect the water
+  flowing into them during a sub-step; this water is then removed and reported as
+  before.
+
+Domain boundary
+  There is no flux through the boundary of the computational domain (unless the grid is
+  periodic).
+
+Sub-step length
+  A sub-step is :config:`hydrology.routing.implicit.time_step_factor` times longer than
+  the one allowed by :eq:`eq-routing-explicit-limits` (but not longer than
+  :config:`hydrology.maximum_time_step` or the remaining part of the update). This ties
+  the length of a sub-step to the time scale of the flow, which controls the error due
+  to lagging.
+
+Linear solver
+  PISM uses PETSc's ``KSP`` with the prefix ``hydrology_``. The matrix is not symmetric
+  (because of upwinding), so the default Krylov method is BiCGStab (``-hydrology_ksp_type
+  bcgs``) with PETSc's default preconditioner (block Jacobi with ILU(0) on each block)
+  and the relative tolerance of `10^{-10}` (``-hydrology_ksp_rtol``); `W^n` is the
+  initial guess. The tight tolerance keeps the conservation error small. In tests this
+  setup needed 2 to 6 iterations per sub-step and was faster than Jacobi and SOR
+  preconditioners.
+
+Reported flux
+  The time-averaged flux uses the advective flux computed using `\mathbf{V}^n` and
+  `W^{n+1}`, weighted by the length of a sub-step.
+
+.. note::
+
+   One semi-implicit sub-step costs about as much as 10 explicit ones (matrix assembly
+   and a linear solve), so this scheme is worth using only if the explicit scheme takes
+   many more than 10 sub-steps per update, e.g. on fine grids.
+
+   To choose :config:`hydrology.routing.implicit.time_step_factor`, compare results to an
+   explicit run of a shorter version of your setup. In a test on a 1 km grid in which
+   the explicit scheme needed about 350 sub-steps per update, factors of 20, 50, 200, and
+   1000 gave speed-ups of about 2, 4, 9, and 18 and relative differences in ``bwat`` (in
+   the `L^1` norm, after 10 model days) of 0.2%, 0.5%, 1.4%, and 5%.
+
+   This scheme is implemented for the ``routing`` model only: ``distributed`` ignores
+   :config:`hydrology.routing.implicit.enabled`.
+
 .. FIXME -hydrology distributed is not documented except by :cite:`BuelervanPelt2015`
