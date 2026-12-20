@@ -945,7 +945,7 @@ std::string Config::json() const {
   return json.dump(indent, indent_char, ensure_ascii);
 }
 
-int Config::max_length = 32768;
+int Config::max_length = 65536;
 
 VariableMetadata config_metadata(const Config &config) {
   VariableMetadata result("pism_config", { { "cfg", Config::max_length } }, config.unit_system());

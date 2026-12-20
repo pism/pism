@@ -3,6 +3,9 @@
 Changes since v2.3.0
 ====================
 
+- Increase the maximum length of the string used to save configuration parameters to
+  output files (the `pism_config` variable) from 32768 to 65536 characters. Runs with many
+  long file names stopped with "JSON string length exceeds 32768".
 - Fix the Blatter stress balance (`-stress_balance blatter`) in the regional mode
   (`-regional`). Previously the Blatter mesh followed `grid.periodicity` (`xy` by
   default), so elements "wrapped around" the domain and connected the "no model" strips
