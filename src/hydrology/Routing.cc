@@ -841,6 +841,11 @@ int Routing::implicit_W_step(double dt,
     ierr = DMCreateMatrix(*da, m_A.rawptr());
     PISM_CHK(ierr, "DMCreateMatrix");
 
+    // Each process sets its own rows only: this allows PETSc to skip the communication
+    // looking for entries set by other processes during each matrix assembly.
+    ierr = MatSetOption(m_A, MAT_NO_OFF_PROC_ENTRIES, PETSC_TRUE);
+    PISM_CHK(ierr, "MatSetOption");
+
     ierr = KSPCreate(m_grid->com, m_ksp.rawptr());
     PISM_CHK(ierr, "KSPCreate");
 
@@ -874,8 +879,15 @@ int Routing::implicit_W_step(double dt,
     cx = dt / m_dx,
     cy = dt / m_dy;
 
+  // Corner and width of the local sub-domain *with* ghosts: used to compute local indices
+  // of rows and columns, i.e. indices into a "local" (ghosted) vector.
+  PetscInt gxs = 0, gys = 0, gxm = 0;
+  ierr = DMDAGetGhostCorners(*W.dm(), &gxs, &gys, NULL, &gxm, NULL, NULL);
+  PISM_CHK(ierr, "DMDAGetGhostCorners");
+
   // Assemble the matrix and the right hand side. Note: this block ensures that we are
   // done modifying m_rhs and W_new before the KSPSolve() call below.
+  profiling().begin("routing_W_implicit.assembly");
   {
   array::AccessScope list{&cell_type, &W, &Wstag, &Wtill, &Wtill_new, &K, &V,
                           &surface_input_rate, &basal_melt_rate, &m_rhs, &W_new};
@@ -930,21 +942,18 @@ int Routing::implicit_W_step(double dt,
                      cy * (std::max(Vn, 0.0) + Dn - std::min(Vs, 0.0) + Ds));
       }
 
-      MatStencil row, col[5];
+      // Use local indices to avoid the cost of converting grid indices to matrix rows
+      // and columns for each entry (compare MatSetValuesStencil()).
+      const PetscInt row = (j - gys) * gxm + (i - gxs);
+      PetscInt col[5];
       double values[5];
       int n = 0;
 
       auto add = [&](int I, int J, double value) {
-        col[n].i = I;
-        col[n].j = J;
-        col[n].c = 0;
+        col[n] = (J - gys) * gxm + (I - gxs);
         values[n] = value;
         ++n;
       };
-
-      row.i = i;
-      row.j = j;
-      row.c = 0;
 
       add(i, j, diagonal);
       if (has_e) {
@@ -960,8 +969,8 @@ int Routing::implicit_W_step(double dt,
         add(i, j - 1, sink(i, j - 1) ? 0.0 : cy * (-std::max(Vs, 0.0) - Ds));
       }
 
-      ierr = MatSetValuesStencil(m_A, 1, &row, n, col, values, INSERT_VALUES);
-      PISM_CHK(ierr, "MatSetValuesStencil");
+      ierr = MatSetValuesLocal(m_A, 1, &row, n, col, values, INSERT_VALUES);
+      PISM_CHK(ierr, "MatSetValuesLocal");
 
       const double
         input_rate   = surface_input_rate(i, j) + basal_melt_rate(i, j),
@@ -982,11 +991,19 @@ int Routing::implicit_W_step(double dt,
   ierr = MatAssemblyEnd(m_A, MAT_FINAL_ASSEMBLY);
   PISM_CHK(ierr, "MatAssemblyEnd");
 
+  // The sparsity pattern is the same in all sub-steps: tell PETSc not to look for new
+  // non-zero locations after the first assembly.
+  ierr = MatSetOption(m_A, MAT_NEW_NONZERO_LOCATIONS, PETSC_FALSE);
+  PISM_CHK(ierr, "MatSetOption");
+  profiling().end("routing_W_implicit.assembly");
+
   ierr = KSPSetOperators(m_ksp, m_A, m_A);
   PISM_CHK(ierr, "KSPSetOperators");
 
+  profiling().begin("routing_W_implicit.solve");
   ierr = KSPSolve(m_ksp, m_rhs.vec(), W_new.vec());
   PISM_CHK(ierr, "KSPSolve");
+  profiling().end("routing_W_implicit.solve");
 
   KSPConvergedReason reason;
   ierr = KSPGetConvergedReason(m_ksp, &reason);
