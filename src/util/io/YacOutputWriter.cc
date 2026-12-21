@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstring>
 #include <mpi.h>
+#include <petsclog.h>
 #include <vector>
 
 #include "pism/external/nlohmann/json.hpp"
@@ -356,6 +357,17 @@ YacOutputWriter::~YacOutputWriter() {
  */
 void YacOutputWriter::initialize_impl(const std::set<VariableMetadata> &array_variables) {
 
+  // profiling events (visible in the output of -log_view and in the file set using
+  // -profile): definitions of grids and fields and the end of the YAC definition phase
+  PetscLogEvent define_event = 0, enddef_event = 0;
+  {
+    PetscErrorCode ierr = PetscLogEventRegister("io.yac.define", 0, &define_event);
+    PISM_CHK(ierr, "PetscLogEventRegister");
+    ierr = PetscLogEventRegister("io.yac.enddef", 0, &enddef_event);
+    PISM_CHK(ierr, "PetscLogEventRegister");
+  }
+
+  PetscLogEventBegin(define_event, 0, 0, 0, 0);
   for (const auto &variable : array_variables) {
     if (variable.grid_info() == nullptr) {
       continue;
@@ -376,8 +388,11 @@ void YacOutputWriter::initialize_impl(const std::set<VariableMetadata> &array_va
     // define the YAC field
     define_yac_field(variable);
   }
+  PetscLogEventEnd(define_event, 0, 0, 0, 0);
 
+  PetscLogEventBegin(enddef_event, 0, 0, 0, 0);
   end_yac_definitions();
+  PetscLogEventEnd(enddef_event, 0, 0, 0, 0);
 }
 
 void YacOutputWriter::define_variable_impl(const std::string &file_name,

@@ -30,6 +30,7 @@
 #include "pism/stressbalance/SSB_Modifier.hh"
 #include "pism/stressbalance/ShallowStressBalance.hh"
 #include "pism/stressbalance/StressBalance.hh"
+#include "pism/util/Profiling.hh"
 #include "pism/util/Diagnostic.hh"
 #include "pism/util/EnthalpyConverter.hh"
 #include "pism/util/error_handling.hh"
@@ -5092,11 +5093,22 @@ void IceModel::init_outputs(InputOptions options, DiagnosticReport report_type) 
     all_variables = pism::combine(all_variables, m_spatial_file_contents);
     all_variables = pism::combine(all_variables, m_checkpoint_file_contents);
 
+    // With asynchronous output this defines YAC grids and fields and ends the YAC
+    // definition phase, which can take a long time on large grids.
+    const Profiling &profiling = m_ctx->profiling();
+    profiling.begin("io.writer_init");
+
+    if (m_output_writer->is_async() or m_snapshot_writer->is_async()) {
+      m_log->message(2, "* Initializing asynchronous output (this may take a while)...\n");
+    }
+
     m_output_writer->initialize(all_variables);
 
     if (m_snapshot_writer != m_output_writer) {
       m_snapshot_writer->initialize(all_variables);
     }
+
+    profiling.end("io.writer_init");
 
     // note: no need to call m_spatial_writer->initialize() because it is equal to
     // m_snapshot_writer.
