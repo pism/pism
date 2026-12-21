@@ -385,7 +385,7 @@ Linear solver
   PISM uses PETSc's ``KSP`` with the prefix ``hydrology_``. The matrix is not symmetric
   (because of upwinding), so the default Krylov method is BiCGStab (``-hydrology_ksp_type
   bcgs``) with PETSc's default preconditioner (block Jacobi with ILU(0) on each block)
-  and the relative tolerance of `10^{-10}` (``-hydrology_ksp_rtol``); `W^n` is the
+  and the relative tolerance of `10^{-8}` (``-hydrology_ksp_rtol``); `W^n` is the
   initial guess. The tight tolerance keeps the conservation error small. In tests this
   setup needed 2 to 6 iterations per sub-step and was faster than Jacobi and SOR
   preconditioners.

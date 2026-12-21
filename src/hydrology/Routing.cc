@@ -856,7 +856,7 @@ int Routing::implicit_W_step(double dt,
     ierr = KSPSetType(m_ksp, KSPBCGS);
     PISM_CHK(ierr, "KSPSetType");
 
-    ierr = KSPSetTolerances(m_ksp, 1e-10, PETSC_DEFAULT, PETSC_DEFAULT, PETSC_DEFAULT);
+    ierr = KSPSetTolerances(m_ksp, 1e-8, PETSC_DEFAULT, PETSC_DEFAULT, PETSC_DEFAULT);
     PISM_CHK(ierr, "KSPSetTolerances");
 
     ierr = KSPSetInitialGuessNonzero(m_ksp, PETSC_TRUE);
