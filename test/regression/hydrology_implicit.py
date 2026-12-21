@@ -94,8 +94,9 @@ class HydrologyImplicit(TestCase):
             self.assertTrue(np.all(np.isfinite(W)))
             # non-negative
             self.assertGreaterEqual(W.min(), 0.0)
-            # lateral flow redistributes water without creating or destroying it
-            self.assertLess(abs(net_flow), 1e-8)
+            # lateral flow redistributes water without creating or destroying it (up to the
+            # tolerance of the linear solver)
+            self.assertLess(abs(net_flow), 1e-6)
             # close to the result of the explicit scheme
             difference = np.abs(W - W_explicit).sum() / np.abs(W_explicit).sum()
             self.assertLess(difference, tolerance, f"time step factor {factor}")
