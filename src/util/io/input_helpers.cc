@@ -17,6 +17,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include <algorithm>
 #include <cmath>
 
 #include "io_helpers.hh"
@@ -382,6 +383,11 @@ static void read_distributed_array(const File &file, const std::string &variable
     auto dim_types = dimension_types(file, variable_name, unit_system);
 
     auto sc = compute_start_and_count(dim_types, start, count);
+
+    // The experiment ID dimension has length 1 and does not change the storage order of
+    // the remaining axes: ignore it when checking if the data have to be transposed.
+    dim_types.erase(std::remove(dim_types.begin(), dim_types.end(), EXP_ID_AXIS),
+                    dim_types.end());
 
     auto size = count[X_AXIS] * count[Y_AXIS] * count[Z_AXIS];
 
