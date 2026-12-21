@@ -21,6 +21,11 @@ RUN <<EOF
     echo "Replace YAC with version ${YAC_VERSION}"
 
     set -eux
+
+    # YAC 3.22 needs Cython 3.1.0 or newer to build its Python bindings (Ubuntu 24.04
+    # provides 3.0.x). Install it in the Python virtual environment in /opt/pism.
+    python3 -m pip install "cython>=3.1.0"
+
     rm -rf /opt/yac
     export yac_version=${YAC_VERSION}
     bash /tmp/yac.sh
