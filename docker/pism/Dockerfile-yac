@@ -1,0 +1,86 @@
+# A copy of docker/pism/Dockerfile that replaces YAC in the "base" image with a different
+# version before building PISM. Use it to test a YAC version without rebuilding (and
+# re-tagging) the shared "base" and "runtime" images.
+#
+# To build, run the "Build container for arbitrary branch (manual)" workflow with
+# "dockerfile" set to docker/pism/Dockerfile-yac, or locally from the top of the source tree:
+#
+#   docker build -f docker/pism/Dockerfile-yac --build-arg YAC_VERSION=3.22.1 -t pism:yac-test .
+#
+# Keep the rest of this file in sync with docker/pism/Dockerfile.
+
+ARG BASE=ghcr.io/pism/pism-base:latest
+ARG RUNTIME=ghcr.io/pism/pism-runtime:latest
+
+FROM ${BASE} AS pism-base
+
+# Replace YAC installed in the "base" image (see docker/pism/base/yac.sh)
+ARG YAC_VERSION=3.22.1
+COPY docker/pism/base/yac.sh /tmp/
+RUN <<EOF
+    echo "Replace YAC with version ${YAC_VERSION}"
+
+    set -eux
+    rm -rf /opt/yac
+    export yac_version=${YAC_VERSION}
+    bash /tmp/yac.sh
+
+    rm -rf /var/tmp/build/yac
+EOF
+
+COPY docker/pism/pism.sh /tmp/
+# Copy the Docker context to /var/tmp/pism-src
+COPY . /var/tmp/pism-src
+RUN <<EOF
+    echo "Install PISM"
+
+    set -eux
+    export src_dir=/var/tmp/pism-src
+    export build_dir=/var/tmp/build/pism
+    export prefix=/opt/pism
+
+    /tmp/pism.sh
+
+    rm -rf ${build_dir}
+    rm -rf ${prefix}/include ${prefix}/share/doc/pism
+EOF
+
+FROM ${RUNTIME} AS pism-container
+
+# copy PISM's runtime dependencies that were built from sources:
+COPY --from=pism-base /opt/hdf5 /opt/hdf5/
+COPY --from=pism-base /opt/netcdf /opt/netcdf/
+COPY --from=pism-base /opt/petsc /opt/petsc/
+COPY --from=pism-base /opt/pism /opt/pism/
+COPY --from=pism-base /opt/yac /opt/yac/
+COPY --from=pism-base /opt/yaxt /opt/yaxt/
+
+# Add HDF5, NetCDF, PETSc to PATH:
+ENV PATH="/opt/hdf5/bin:/opt/netcdf/bin:/opt/petsc/bin:$PATH"
+
+ENV PYTHONPATH=""
+# Add YAC to PYTHONPATH
+ENV PYTHONPATH=/opt/yac/lib/python3.12/site-packages/:$PYTHONPATH
+# Add PETSc to PYTHONPATH
+ENV PYTHONPATH=/opt/petsc/lib/:$PYTHONPATH
+# Add PISM to PYTHONPATH
+ENV PYTHONPATH=/opt/pism/lib/python3.12/site-packages/:$PYTHONPATH
+
+# PROJ data location
+ENV PROJ_DATA=/usr/share/proj
+
+RUN ln -s /opt/intel/oneapi/setvars.sh /etc/profile.d/02-intel-oneapi-setvars.sh
+
+# Add a non-privileged user
+RUN useradd --create-home --system --shell=/bin/false worker && usermod --lock worker
+USER worker
+
+ARG ONEAPI_VERSION=2025.3
+ARG IMPI_VERSION=2021.17
+
+# Important parts of "source /opt/intel/oneapi/setvars.sh"
+ENV ONEAPI_ROOT=/opt/intel/oneapi
+ENV LD_LIBRARY_PATH=${ONEAPI_ROOT}/tbb/${IMPI_VERSION}/env/../lib/intel64/gcc4.8:${ONEAPI_ROOT}/mpi/${IMPI_VERSION}/opt/mpi/libfabric/lib:${ONEAPI_ROOT}/mpi/${IMPI_VERSION}/lib:${ONEAPI_ROOT}/mkl/${ONEAPI_VERSION}/lib:${ONEAPI_ROOT}/compiler/${ONEAPI_VERSION}/opt/compiler/lib:${ONEAPI_ROOT}/compiler/${ONEAPI_VERSION}/lib:${ONEAPI_ROOT}/mpi/${IMPI_VERSION}/opt/mpi/libfabric/lib:${ONEAPI_ROOT}/mpi/${IMPI_VERSION}/lib:${ONEAPI_ROOT}/compiler/${ONEAPI_VERSION}/opt/compiler/lib:${ONEAPI_ROOT}/compiler/${ONEAPI_VERSION}/lib
+ENV I_MPI_ROOT=${ONEAPI_ROOT}/mpi/${IMPI_VERSION}
+ENV FI_PROVIDER_PATH=${ONEAPI_ROOT}/mpi/${IMPI_VERSION}/opt/mpi/libfabric/lib/prov:/usr/lib/x86_64-linux-gnu/libfabric
+ENV PATH=${ONEAPI_ROOT}/mpi/${IMPI_VERSION}/bin:${ONEAPI_ROOT}/mkl/${ONEAPI_VERSION}/bin/:${ONEAPI_ROOT}/compiler/${ONEAPI_VERSION}/bin:${PATH}
