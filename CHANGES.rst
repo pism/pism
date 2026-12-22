@@ -6,6 +6,12 @@ Changes since v2.3.0
 - Increase the maximum length of the string used to save configuration parameters to
   output files (the `pism_config` variable) from 32768 to 65536 characters. Runs with many
   long file names stopped with "JSON string length exceeds 32768".
+- Speed up the initialization of asynchronous output (`-output.asynchronous`) in runs
+  using `-bed_deformation.model lc`. The extended grid of this model (16 times more points
+  than the model grid by default) is now defined as a "cloud" of points instead of a grid
+  with cells; this takes about 3 times less time and about half the memory in the output
+  writer. Fields on the model grid are not affected. Also fix `pism_ismip7_writer`, which
+  failed when asked to write a field on a grid without projection information.
 - Fix the Blatter stress balance (`-stress_balance blatter`) in the regional mode
   (`-regional`). Previously the Blatter mesh followed `grid.periodicity` (`xy` by
   default), so elements "wrapped around" the domain and connected the "no model" strips
