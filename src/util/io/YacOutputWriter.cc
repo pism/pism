@@ -82,6 +82,17 @@ static std::string grid_name(const VariableMetadata &variable) {
 }
 
 /*!
+ * Return `true` if a variable uses the model grid (horizontal dimensions "x" and "y"),
+ * `false` if it uses some other grid (e.g. the extended grid of the Lingle-Clark bed
+ * deformation model, with dimensions "x_lc" and "y_lc").
+ */
+static bool uses_model_grid(const VariableMetadata &variable) {
+  const auto &dims = variable.dimensions();
+  auto is_x_or_y = [](const std::string &name) { return name == "x" or name == "y"; };
+  return is_x_or_y(dims[0].get_name()) and is_x_or_y(dims[1].get_name());
+}
+
+/*!
  * Free buffers used to cache numeric data sent using MPI_Isend().
  */
 static void free_array_buffers(std::vector<double *> &buffers) {
@@ -192,9 +203,22 @@ int YacOutputWriter::tag(const std::string &variable_name, TagTreatment flag) {
 // Initializes the YAC grid and sends the geometrical information to
 // the server so that it can also initialize its own grid
 void YacOutputWriter::define_yac_grid(const VariableMetadata &variable,
-                                      const std::string &proj_string) {
+                                      const std::string &model_grid_proj_string) {
 
   const auto grid_name = details::grid_name(variable);
+
+  // Use projection info (and so a YAC grid with cells and "real" longitudes and
+  // latitudes) for the model grid only: the output server may need to interpolate fields
+  // on this grid to a different one.
+  //
+  // All other grids (e.g. the extended grid of the Lingle-Clark bed deformation model) are
+  // defined as "clouds" of points with "fake" coordinates. This is enough to move data to
+  // the output server without interpolation and is *much* cheaper: a grid with cells
+  // requires a lot more time and memory in yac_cenddef(), both here and on the server
+  // (which has to hold the whole grid in one process). The extended grid mentioned above
+  // has 16 times more points than the model grid by default.
+  const std::string proj_string =
+      details::uses_model_grid(variable) ? model_grid_proj_string : std::string{};
 
   if (m_point_set_id.find(grid_name) != m_point_set_id.end()) {
     // this grid was defined already
@@ -207,6 +231,9 @@ void YacOutputWriter::define_yac_grid(const VariableMetadata &variable,
   {
     nlohmann::json info;
     info["grid_name"] = grid_name;
+    // tell the server if this is the model grid (the only one it may need to interpolate
+    // from)
+    info["model_grid"] = details::uses_model_grid(variable);
 
     send_action(DEFINE_YAC_GRID, info);
   }
@@ -226,13 +253,12 @@ void YacOutputWriter::define_yac_grid(const VariableMetadata &variable,
     details::fake_point_coordinates(grid, longitudes, latitudes);
     // Define the YAC grid and point set:
     {
-      // Defines the YAC grid and points using the local points
-      int cyclic_dims[]  = { 0, 0 };
-      int nbr_vertices[] = { (int)grid.xm, (int)grid.ym };
+      // Defines the YAC grid (a "cloud" of points: no cells or edges) and points using
+      // the local points
       int grid_id        = -1;
       int point_set_id   = -1;
-      yac_cdef_grid_curve2d(grid_name.c_str(), nbr_vertices, cyclic_dims, longitudes.data(),
-                            latitudes.data(), &grid_id);
+      yac_cdef_grid_cloud(grid_name.c_str(), (int)latitudes.size(), longitudes.data(),
+                          latitudes.data(), &grid_id);
       yac_cdef_points_unstruct(grid_id, (int)latitudes.size(), YAC_LOCATION_CORNER,
                                longitudes.data(), latitudes.data(), &point_set_id);
 
