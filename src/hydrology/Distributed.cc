@@ -355,8 +355,6 @@ void Distributed::update_impl(double t, double dt, const Inputs& inputs) {
     // to get Q, W needs valid ghosts
     advective_fluxes(m_Vstag, m_W, m_Qstag);
 
-    m_Qstag_average.add(hdt, m_Qstag);
-
     {
       const double
         dt_cfl    = max_timestep_W_cfl(),
@@ -368,6 +366,10 @@ void Distributed::update_impl(double t, double dt, const Inputs& inputs) {
       hdt = std::min(hdt, dt_diff_w);
       hdt = std::min(hdt, dt_diff_p);
     }
+
+    // accumulate the flux to compute its time average (note: this has to use the length of
+    // the *current* sub-step)
+    m_Qstag_average.add(hdt, m_Qstag);
 
     m_log->message(3, "  hydrology step %05d, dt = %f s\n", step_counter, hdt);
 
