@@ -1,6 +1,8 @@
-# A copy of docker/pism/Dockerfile that replaces YAC in the "base" image with a different
-# version before building PISM. Use it to test a YAC version without rebuilding (and
-# re-tagging) the shared "base" and "runtime" images.
+# A copy of docker/pism/Dockerfile for testing changes to PISM's prerequisites without
+# rebuilding (and re-tagging) the shared "base" and "runtime" images. It
+#
+# - replaces YAC in the "base" image with a different version before building PISM,
+# - adds user-space InfiniBand libraries and UCX to the final image.
 #
 # To build, run the "Build container for arbitrary branch (manual)" workflow with
 # "dockerfile" set to docker/pism/Dockerfile-yac, or locally from the top of the source tree:
@@ -75,6 +77,27 @@ ENV PYTHONPATH=/opt/pism/lib/python3.12/site-packages/:$PYTHONPATH
 ENV PROJ_DATA=/usr/share/proj
 
 RUN ln -s /opt/intel/oneapi/setvars.sh /etc/profile.d/02-intel-oneapi-setvars.sh
+
+# Install user-space InfiniBand libraries and UCX. Without them the libfabric shipped with
+# Intel MPI cannot load its "verbs" and "mlx" providers and falls back to TCP, even on
+# systems with an InfiniBand network. (Check using "fi_info -l" in the container.)
+RUN <<EOF
+    echo "Install InfiniBand and UCX libraries"
+
+    set -eux
+    apt-get update
+
+    apt-get install -y --no-install-recommends \
+    ibverbs-providers \
+    ibverbs-utils \
+    libucx0 \
+    rdma-core \
+    rdmacm-utils \
+    ucx-utils \
+    ""
+
+    rm -rf /var/lib/apt/lists/*
+EOF
 
 # Add a non-privileged user
 RUN useradd --create-home --system --shell=/bin/false worker && usermod --lock worker
