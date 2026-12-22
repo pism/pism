@@ -3,6 +3,9 @@
 Changes since v2.3.0
 ====================
 
+- Install user-space InfiniBand libraries and UCX in PISM's Docker images. Without them
+  Intel MPI in a container could not use an InfiniBand network and silently fell back to
+  TCP.
 - Add two more 2D diagnostics:
   `tendency_of_ice_mass_due_to_basal_mass_flux_{grounded,floating}`. These are
   equivalent to `basal_mass_flux_{grounded,floating}`, but in `Gt/year` instead of
