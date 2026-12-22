@@ -21,6 +21,8 @@ Technical notes
 
    steady-hydrology.rst
 
+   hydrology-semi-implicit.rst
+
    ocean-th.rst
 
    blatter-pattyn.rst
