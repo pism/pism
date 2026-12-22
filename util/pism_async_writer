@@ -165,16 +165,8 @@ class YacWrapper:
         x_span = x[-1] - x_min
         y_span = y[-1] - y_min
 
-        Mx = x.size
-        My = y.size
-
-        lon = np.zeros((My, Mx))
-        lat = np.zeros_like(lon)
-
-        for r in range(My):
-            for c in range(Mx):
-                lon[r, c] = (x[c] - x_min) / x_span
-                lat[r, c] = (y[r] - y_min) / y_span
+        # Note: this has to match fake_point_coordinates() in YacOutputWriter.cc
+        lon, lat = np.meshgrid((x - x_min) / x_span, (y - y_min) / y_span)
 
         return lon, lat
 

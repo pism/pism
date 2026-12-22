@@ -326,16 +326,8 @@ class YacWrapper:
         x_span = x[-1] - x_min
         y_span = y[-1] - y_min
 
-        Mx = x.size
-        My = y.size
-
-        lon = np.zeros((My, Mx))
-        lat = np.zeros_like(lon)
-
-        for r in range(My):
-            for c in range(Mx):
-                lon[r, c] = (x[c] - x_min) / x_span
-                lat[r, c] = (y[r] - y_min) / y_span
+        # Note: this has to match fake_point_coordinates() in YacOutputWriter.cc
+        lon, lat = np.meshgrid((x - x_min) / x_span, (y - y_min) / y_span)
 
         return lon, lat
 
@@ -356,8 +348,8 @@ class YacWrapper:
             lon, lat = Proj(proj_string)(xx, yy, inverse=True, radians=True)
 
         # Create grid and define point locations cell centers:
-        grid = yac.CloudGrid(self._output_grid_name(grid_name), lon, lat)
-        grid.points = grid.def_points(yac.Location.CORNER, lon, lat)
+        grid = yac.CloudGrid(self._output_grid_name(grid_name), lon.ravel(), lat.ravel())
+        grid.points = grid.def_points(lon.ravel(), lat.ravel())
 
         interpolation_stack = yac.InterpolationStack()
         interpolation_stack.add_nnn(yac.NNNReductionType.AVG, 1, 1., 0.)
@@ -375,7 +367,10 @@ class YacWrapper:
 
         proj_string, x, y = self.receive_grid_info()
 
-        if output_grid is None:
+        # Only fields on the model grid are interpolated to the output grid. All other
+        # grids (e.g. the extended grid of the Lingle-Clark bed deformation model) are
+        # reproduced here as is.
+        if output_grid is None or not metadata.get("model_grid", True):
             logger.debug(f"grid size: {(len(x), len(y))}")
             x_size = len(x)
             y_size = len(y)
