@@ -42,6 +42,32 @@ RUN <<EOF
     rm -rf /var/lib/apt/lists/*
 EOF
 
+# Install user-space InfiniBand libraries and UCX. Without them the libfabric shipped with
+# Intel MPI cannot load its "verbs" and "mlx" providers and silently falls back to TCP,
+# even on systems with an InfiniBand network.
+#
+# To check, run
+#
+#   $I_MPI_ROOT/opt/mpi/libfabric/bin/fi_info -l
+#
+# in the container on a compute node: the list should include "mlx" or "verbs". Set
+# I_MPI_DEBUG=5 to make Intel MPI print the provider it selected ("libfabric provider: mlx").
+RUN <<EOF
+    echo "Install InfiniBand and UCX libraries"
+    apt-get update
+
+    apt-get install -y --no-install-recommends \
+    ibverbs-providers \
+    ibverbs-utils \
+    libucx0 \
+    rdma-core \
+    rdmacm-utils \
+    ucx-utils \
+    ""
+
+    rm -rf /var/lib/apt/lists/*
+EOF
+
 FROM intel-runtime AS pism-runtime
 
 RUN <<EOF
